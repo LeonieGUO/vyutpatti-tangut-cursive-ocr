@@ -3,8 +3,8 @@
 <h1>Vyutpatti-Tangut-Cursive-OCR</h1>
 
 <p>
-  <strong>Cursive Tangut Residual OCR Adapter for <code>tangut-mixocr</code> (<code>mixocr-v4.9</code>)</strong><br />
-  <strong>基於 <code>tangut-mixocr</code>（<code>mixocr-v4.9</code>）之西夏草書 OCR 殘差適配器</strong>
+  <strong>Cursive Tangut Optical Character Recognition Residual Model</strong><br />
+  <strong>西夏草書光學字元辨識（OCR）殘差模型</strong>
 </p>
 
 <p>

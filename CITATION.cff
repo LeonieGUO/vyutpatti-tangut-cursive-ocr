@@ -1,6 +1,6 @@
 cff-version: 1.2.0
 message: "If you use this cursive Tangut OCR adapter or codebase in your research, please cite it as below."
-title: "Vyutpatti-Tangut-Cursive-OCR: Cursive Tangut Residual OCR Adapter for tangut-mixocr"
+title: "Vyutpatti-Tangut-Cursive-OCR: Cursive Tangut Optical Character Recognition Residual Model"
 version: "1.0.0"
 date-released: "2026-12-23"
 license: "MIT"
