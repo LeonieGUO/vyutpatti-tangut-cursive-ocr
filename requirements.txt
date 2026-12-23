@@ -1,0 +1,6 @@
+numpy>=1.26
+opencv-python>=4.9
+onnxruntime>=1.18
+pillow>=10.0
+pymupdf>=1.24
+huggingface_hub>=0.24

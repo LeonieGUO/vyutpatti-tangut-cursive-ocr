@@ -1,0 +1,51 @@
+{
+  "version": "mixocr-v4.9-cursive-v1",
+  "baseModel": "mixocr-v4.9",
+  "baseGlyphSha256": "36326925d113b7b9c2ae1fd671e89dc2976226588844a10a33640038acd11094",
+  "trainedAt": "2026-12-21T09:45:54Z",
+  "sources": [
+    "https://www.babelstone.co.uk/Tangut/CursiveExamples.html",
+    "https://www.babelstone.co.uk/Tangut/CursiveTangut.html"
+  ],
+  "attribution": "BabelStone (Andrew West), Arakawa Shintaro & Ono Hiroko (2016), Kolokolov & Kyčanov (1966), Baisigou Square Pagoda manuscripts",
+  "dataset": {
+    "uniqueCharacters": 108,
+    "totalGlyphExamples": 210,
+    "augmentedViews": 2100,
+    "printedNegativeControls": 774,
+    "referencePlates": {
+      "kolokolov_1966": 7,
+      "baisigou_f027": 12,
+      "arakawa_2016": 5
+    }
+  },
+  "benchmarks": {
+    "loocvUnseenRealManuscript": {
+      "samples": 173,
+      "multiFormCharacters": 71,
+      "baselineTop1": 0.3064,
+      "baselineTop5": 0.474,
+      "baselineTop10": 0.5491,
+      "baselineTop24": 0.659,
+      "cursiveTop1": 0.6127,
+      "cursiveTop5": 0.8266,
+      "cursiveTop10": 0.8555,
+      "cursiveTop24": 0.8902,
+      "meanCursiveDomainScore": 0.9237
+    },
+    "unseenPrintedHoldout": {
+      "samples": 387,
+      "baselineTop1": 1.0,
+      "cursiveTop1": 1.0,
+      "meanPrintedDomainScore": 0.2365
+    },
+    "allCharsCalligraphicStressTest": {
+      "samples": 210,
+      "baselineTop1": 0.3095,
+      "baselineTop5": 0.4762,
+      "cursiveTop1": 1.0,
+      "cursiveTop5": 1.0
+    }
+  },
+  "adapterSizeBytes": 2401443
+}

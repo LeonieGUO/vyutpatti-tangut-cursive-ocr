@@ -1,0 +1,20 @@
+cff-version: 1.2.0
+message: "If you use this cursive Tangut OCR adapter or codebase in your research, please cite it as below."
+title: "Vyutpatti-Tangut-Cursive-OCR: Zero-Forgetting Hybrid Cursive Tangut Residual OCR Adapter"
+version: "1.0.0"
+date-released: "2026-12-23"
+license: "MIT"
+repository-code: "https://github.com/LeonieGUO/vyutpatti-tangut-cursive-ocr"
+url: "https://huggingface.co/XiajieGuo/vyutpatti-tangut-cursive-ocr"
+authors:
+  - family-names: "Guo"
+    given-names: "Xiajie"
+    affiliation: "Universität Hamburg"
+    email: "xiajie.guo@studium.uni-hamburg.de"
+keywords:
+  - tangut
+  - xixia
+  - cursive-tangut
+  - ocr
+  - historical-documents
+  - digital-humanities
