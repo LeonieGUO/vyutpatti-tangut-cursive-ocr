@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "vyutpatti-tangut-cursive-ocr"
 version = "1.0.0"
-description = "Zero-forgetting hybrid cursive Tangut (西夏草書) residual OCR adapter on FlagRain tangut-mixocr (mixocr-v4.9)"
+description = "Cursive Tangut residual OCR adapter for FlagRain tangut-mixocr (mixocr-v4.9)"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.10"
