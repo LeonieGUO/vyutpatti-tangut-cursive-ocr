@@ -54,14 +54,18 @@
 | Unseen Cursive Manuscripts (BabelStone LOOCV · Top-5 / Top-24) | 173 | 47.40% / 65.90% | **78.03% / 85.55%** | **+30.63 / +19.65 pts** |
 | Unseen Printed / Woodblock Holdout (Top-1) | 982 | 100.00% | **100.00%** | **0.00 pts** |
 
-#### v2.1 Line-Level Bidirectional LM Rescoring (`--glyph-seq`, [`eval_reports/v2_1_upgrades_meta.json`](eval_reports/v2_1_upgrades_meta.json))
+#### v2.1 / v2.2 Line-Level Contextual LM Rescoring Ablation (`--glyph-seq`, [`v2_1_upgrades_meta.json`](eval_reports/v2_1_upgrades_meta.json) · [`cursive_4b_rescore_eval.json`](eval_reports/cursive_4b_rescore_eval.json))
 
-| Zero-Leakage Unseen Witness Lines | Samples | Visual Top-1 | `+ Bidir LM (5-gram + nnlm.onnx)` | Gain |
-| --- | ---: | ---: | ---: | ---: |
-| Baseline `mixocr-v4.9` on `Tang. 5116` | 848 | 33.49% | **44.22%** | **+10.73 pts** |
-| Baseline `mixocr-v4.9` on `Tang. 2892` | 1,205 | 68.38% | **83.65%** | **+15.27 pts** |
-| LOO `mixocr-v4.9-cursive-v2` on unseen `Tang. 5116` | 848 | 54.36% | **56.96%** | **+2.59 pts** |
-| LOO `mixocr-v4.9-cursive-v2` on unseen `Tang. 2892` | 1,205 | 80.41% | **84.98%** | **+4.56 pts** |
+Strictly zero-leakage Leave-One-Witness-Out comparison between CPU bidirectional rescoring (`CompactLM` 5-gram + `nnlm.onnx`) and unidirectional causal LLM rescoring (`Vyutpatti-Tangut-4B` Base/SFT, strictly blind to witnesses, run on NVIDIA L4 BF16):
+
+| Zero-Leakage Unseen Witness Lines | Samples | Visual Top-1 | **CPU Bidir LM (`5-gram + nnlm.onnx`)** | GPU Causal `4B-Base` (`α=0.35`) | GPU Causal `4B-SFT` (`α=0.35`) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Baseline `mixocr-v4.9` on `Tang. 5116` | 848 | 33.49% | **44.22% (+10.73 pts)** | 38.56% (+5.07 pts) | 37.85% (+4.36 pts) |
+| Baseline `mixocr-v4.9` on `Tang. 2892` | 1,205 | 68.38% | **83.65% (+15.27 pts)** | 75.60% (+7.22 pts) | 75.35% (+6.97 pts) |
+| LOO `cursive-v2` on unseen `Tang. 5116` | 848 | 54.36% | **56.96% (+2.59 pts)** | 51.89% (-2.48 pts) | 50.94% (-3.42 pts) |
+| LOO `cursive-v2` on unseen `Tang. 2892` | 1,205 | 80.41% | **84.98% (+4.56 pts)** | 79.17% (-1.24 pts) | 78.76% (-1.66 pts) |
+
+> **Key Finding**: Lightweight CPU **bidirectional** rescoring (`lm.npz` + `nnlm.onnx`) consistently outperforms unidirectional causal 4B beam search by **+5.0 to +5.8 pts** on unseen cursive lines because right-to-left context is critical for resolving damaged/ambiguous glyphs without left-to-right exposure bias. Accordingly, CPU bidirectional rescoring is the default in `--glyph-seq`, while `Vyutpatti-Tangut-4B` is best used downstream for full-sentence philological proofreading, lacuna restoration, and translation.
 
 ---
 
