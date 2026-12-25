@@ -1,0 +1,36 @@
+{
+  "version": "vyutpatti-glyph-v3.1",
+  "architecture": "VyutpattiRadicalConvNeXt-ArcFace",
+  "license": "MIT",
+  "gpu": "NVIDIA A100-SXM4-40GB",
+  "trainedAt": "2026-12-25T22:56:52Z",
+  "numChars": 6176,
+  "numRadicals": 402,
+  "fontsUsed": [
+    "BabelStoneTangutWenhai.ttf",
+    "NotoSerifTangut-Regular_hinted.otf",
+    "Tangut N4694 V3.10.ttf",
+    "TangutYinchuan.ttf"
+  ],
+  "temperature": 1.8,
+  "onnxFile": "vyutpatti_glyph_v3_int8.onnx",
+  "onnxInt8SizeMB": 28.26,
+  "benchmarks": {
+    "degradedHistoricalWoodblockWenhaiYinchuan": {
+      "samples": 1500,
+      "top1": 0.5953,
+      "top5": 0.5967
+    },
+    "unseenBabelStoneCursive": {
+      "samples": 71,
+      "top1": 0.5352,
+      "top5": 0.6761
+    },
+    "unseenKharaKhotoTang5116": {
+      "samples": 848,
+      "top1": 0.513,
+      "top5": 0.7193
+    }
+  },
+  "elapsedSeconds": 1147.6
+}
