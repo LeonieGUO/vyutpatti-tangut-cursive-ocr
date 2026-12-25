@@ -122,11 +122,14 @@ def _infer_columns_from_ink_valleys(
 
 def detect_borderless_interlinear_tables(gray: np.ndarray) -> List[Dict]:
     """
-    Fallback parser for borderless or three-line (三線表) interlinear Tangut tables
-    when no full Word-bordered grid is detected on the page.
+    Stanza-window fallback parser for borderless or three-line (三線表) interlinear
+    Tangut tables (such as journal papers using Word tabs, Leipzig glossing, or
+    LaTeX expex/gb4e without vertical rules) when no full Word-bordered grid is
+    detected on the page.
 
-    Finds horizontal text bands via ink projection, groups stacked interlinear lines,
-    and splits multi-column rows via cross-row vertical projection valleys.
+    Because column widths vary from stanza to stanza in borderless interlinear
+    layouts (e.g., 1-char vs 2-to-4-char compound words), column valleys are
+    inferred *per 3-line / 4-line stanza window* rather than across the entire page.
     """
     H, W = gray.shape
     bg = float(np.percentile(gray, 90))
@@ -135,7 +138,7 @@ def detect_borderless_interlinear_tables(gray: np.ndarray) -> List[Dict]:
     ink = np.clip((bg - gray.astype(np.float32)) / max(bg, 1.0), 0.0, 1.0)
     bw = (ink > 0.22).astype(np.uint8)
 
-    # Suppress very long horizontal rules before finding text lines
+    # Suppress very long horizontal rules (headers/footnote dividers/three-line rules)
     h_rules = cv2.morphologyEx(bw * 255, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (max(50, W // 8), 1)))
     bw_text = bw.copy()
     bw_text[cv2.dilate(h_rules, np.ones((3, 3), np.uint8)) > 0] = 0
@@ -145,10 +148,10 @@ def detect_borderless_interlinear_tables(gray: np.ndarray) -> List[Dict]:
     in_line = False
     start = 0
     for y in range(H):
-        if h_proj[y] >= 0.005 and not in_line:
+        if h_proj[y] >= 0.004 and not in_line:
             in_line = True
             start = y
-        elif h_proj[y] < 0.005 and in_line:
+        elif h_proj[y] < 0.004 and in_line:
             in_line = False
             if y - start >= 10:
                 lines.append((max(0, start - 2), min(H, y + 2)))
@@ -158,61 +161,129 @@ def detect_borderless_interlinear_tables(gray: np.ndarray) -> List[Dict]:
     if len(lines) < 3:
         return []
 
-    # Group vertically proximate lines into candidate stanza/table blocks
     line_hs = [y1 - y0 for y0, y1 in lines]
     med_h = float(np.median(line_hs))
-    max_gap = max(18.0, med_h * 1.9)
+    intra_max_gap = max(14.0, med_h * 0.90)
 
-    groups: List[List[Tuple[int, int]]] = [[lines[0]]]
-    for ln in lines[1:]:
-        if ln[0] - groups[-1][-1][1] <= max_gap:
-            groups[-1].append(ln)
-        else:
-            groups.append([ln])
+    def _try_stanza_window(win: List[Tuple[int, int]]) -> Optional[Dict]:
+        # Require tight, consistent intra-stanza vertical spacing (rejects inter-stanza gaps
+        # and tall embedded figures)
+        gaps = []
+        for j in range(len(win)):
+            rh = win[j][1] - win[j][0]
+            if rh > med_h * 2.2 or rh < 10:
+                return None
+            if j > 0:
+                g = win[j][0] - win[j - 1][1]
+                if g > intra_max_gap:
+                    return None
+                gaps.append(g)
+        if gaps and max(gaps) > max(min(gaps) * 1.65 + 4, 18):
+            return None
 
-    tables: List[Dict] = []
-    for grp in groups:
-        if len(grp) < 3:
-            continue
-        ty = grp[0][0]
-        ty1 = grp[-1][1]
+        ty, ty1 = win[0][0], win[-1][1]
         sub_bw = bw_text[ty:ty1, :]
         xs_active = np.where(sub_bw.sum(axis=0) > 0)[0]
         if len(xs_active) < 40:
-            continue
+            return None
         tx = max(0, int(xs_active[0]) - 6)
         tx1 = min(W, int(xs_active[-1]) + 7)
         tw = tx1 - tx
-        if tw < W * 0.25:
-            continue
+        if tw < W * 0.18:
+            return None
 
-        rel_ys = [(y0 - ty, y1 - ty) for y0, y1 in grp]
-        splits = _infer_columns_from_ink_valleys(gray, tx, ty, tw, rel_ys, min_cols=3)
-        if len(splits) - 1 < 3:
-            continue
+        # Compute strict zero-ink vertical valleys across ALL rows in this stanza window
+        col_busy = np.zeros(tw, dtype=np.int32)
+        for y0, y1 in win:
+            strip = bw_text[y0:y1, tx:tx1]
+            col_busy += (strip.mean(axis=0) > 0.015).astype(np.int32)
 
-        rows = []
-        for (y0, y1) in grp:
-            # Check if this row looks like a single continuous merged prose line (free translation)
-            row_bw = bw_text[y0:y1, tx:tx1]
-            # Count how many inferred column boundaries cut straight through solid ink
-            cuts_ink = sum(
-                1 for sx in splits[1:-1]
-                if row_bw[:, max(0, sx - 2):min(tw, sx + 3)].mean() > 0.08
-            )
-            if cuts_ink >= max(2, int((len(splits) - 2) * 0.45)):
-                cells = [(tx, y0, tx1, y1)]
+        is_gap = col_busy == 0
+        min_gap_w = max(4, int(round(med_h * 0.15)))
+        splits: List[int] = [0]
+        x = 0
+        while x < tw:
+            if is_gap[x]:
+                end = x
+                while end < tw and is_gap[end]:
+                    end += 1
+                if x > 6 and end < tw - 6 and (end - x) >= min_gap_w:
+                    mid = (x + end) // 2
+                    if mid - splits[-1] >= max(16, int(med_h * 0.50)):
+                        splits.append(mid)
+                x = end
             else:
-                cells = [
-                    (tx + splits[ci], y0, tx + splits[ci + 1], y1)
-                    for ci in range(len(splits) - 1)
-                    if splits[ci + 1] - splits[ci] >= 12
-                ]
-            if cells:
-                rows.append({"y0": y0, "y1": y1, "cells": cells})
+                x += 1
+        if tw - 1 - splits[-1] >= 12:
+            splits.append(tw - 1)
+        else:
+            splits[-1] = tw - 1
 
-        if len(rows) >= 3:
-            tables.append({"bbox": (tx, ty, tx1, ty1), "rows": rows, "borderless": True})
+        n_cols = len(splits) - 1
+        if n_cols < 3:
+            return None
+
+        # Verify genuine interlinear alignment: every row in the window must populate
+        # at least 65% of the inferred columns (rejects ordinary body prose or footnotes!)
+        rows = []
+        for y0, y1 in win:
+            cells = []
+            non_empty_c = 0
+            for ci in range(n_cols):
+                x0, x1 = tx + splits[ci], tx + splits[ci + 1]
+                cells.append((x0, y0, x1, y1))
+                if bw_text[y0:y1, x0:x1].sum() >= 6:
+                    non_empty_c += 1
+            if non_empty_c < max(3, int(round(n_cols * 0.65))):
+                return None
+            rows.append({"y0": y0, "y1": y1, "cells": cells})
+
+        # Reject dense CJK body prose where whitespace between columns is tiny
+        total_gap_px = int(is_gap.sum())
+        gap_ratio = total_gap_px / float(max(tw, 1))
+        if gap_ratio < 0.14:
+            return None
+
+        return {
+            "bbox": (tx, ty, tx1, ty1),
+            "rows": rows,
+            "borderless": True,
+            "_n_cols": n_cols,
+            "_gap_ratio": gap_ratio,
+        }
+
+    # Greedily match non-overlapping 4-line or 3-line borderless stanzas top-to-bottom.
+    # Includes 1-line lookahead so a trailing prose intro line above a stanza never hijacks
+    # its top row (which would reduce column count by merging adjacent columns).
+    tables: List[Dict] = []
+    i = 0
+    n_lines = len(lines)
+    while i <= n_lines - 3:
+        cand3 = _try_stanza_window(lines[i : i + 3])
+        cand4 = _try_stanza_window(lines[i : i + 4]) if i + 4 <= n_lines else None
+        next3 = _try_stanza_window(lines[i + 1 : i + 4]) if i + 4 <= n_lines else None
+
+        # Choose best candidate starting at i: only prefer 4-line over 3-line if adding the 4th
+        # line preserves column structure (doesn't collapse columns by >1).
+        best_i = None
+        if cand4 is not None and (cand3 is None or cand4["_n_cols"] >= cand3["_n_cols"] - 1):
+            best_i = (4, cand4)
+        elif cand3 is not None:
+            best_i = (3, cand3)
+
+        if best_i is not None:
+            step, tab = best_i
+            # Lookahead guard: if starting 1 line later yields a much cleaner stanza (>= +2 cols),
+            # line i is almost certainly a prose intro line preceding the stanza — skip line i!
+            if next3 is not None and next3["_n_cols"] >= tab["_n_cols"] + 2:
+                i += 1
+                continue
+            tab.pop("_n_cols", None)
+            tab.pop("_gap_ratio", None)
+            tables.append(tab)
+            i += step
+        else:
+            i += 1
 
     tables.sort(key=lambda t: t["bbox"][1])
     return tables

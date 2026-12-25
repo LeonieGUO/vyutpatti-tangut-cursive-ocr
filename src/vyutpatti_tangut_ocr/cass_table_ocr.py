@@ -24,6 +24,7 @@ import base64
 import html
 import json
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -59,6 +60,57 @@ from .train_cass_table_ocr import (
     parse_page_range,
     softmax_logits,
 )
+
+
+_LEIPZIG_STANDARD_TAGS = {
+    "P1", "P2", "AGR", "ERG", "OBJ", "LOC", "NOM", "QUOT", "INSTR", "QUES",
+    "TOP", "COM", "INS", "DEF", "PL", "AUX", "NEG", "MV", "LNK", "△",
+}
+
+_LEIPZIG_TYPO_MAP = {
+    "NEC": "NEG",
+    "NE6": "NEG",
+    "IN8": "INS",
+    "IN5": "INS",
+    "1NS": "INS",
+    "OP": "TOP",
+    "T0P": "TOP",
+    "L0C": "LOC",
+    "N0M": "NOM",
+    "C0M": "COM",
+    "AMV": "MV",
+    "LNX": "LNK",
+    "LMK": "LNK",
+    "AUK": "AUX",
+}
+
+
+def normalize_leipzig_gloss_text(text: str) -> str:
+    """
+    Normalize common cross-font OCR confusions on standard Leipzig grammatical tags
+    both in standalone cells (`NEC` -> `NEG`, `IN8` -> `INS`, `OP` -> `TOP`) and
+    in hyphenated Han-tag glosses (`虽一LNK` -> `虽-LNK`, `能-AMV` -> `能-MV`).
+    """
+    s = (text or "").strip()
+    if not s:
+        return ""
+    # Replace CJK horizontal bar `一` between CJK char and uppercase Leipzig tag with ASCII hyphen `-`
+    s = re.sub(r"([\u4e00-\u9fff])一([A-Z0-9]{2,5})\b", r"\1-\2", s)
+    # Standalone ASCII/tag cell
+    if all(ord(c) < 128 or c == "△" for c in s):
+        up = s.upper()
+        if up in _LEIPZIG_STANDARD_TAGS:
+            return up
+        if up in _LEIPZIG_TYPO_MAP:
+            return _LEIPZIG_TYPO_MAP[up]
+        return s
+    # Mixed `Han-TAG` cell (e.g., `能-AMV`, `向-L0C`, `虽-LNX`)
+    m = re.fullmatch(r"([\u4e00-\u9fff]+)-([A-Za-z0-9]{2,5})", s)
+    if m:
+        han, tag = m.group(1), m.group(2).upper()
+        tag = _LEIPZIG_TYPO_MAP.get(tag, tag)
+        return f"{han}-{tag}"
+    return s
 
 
 def imread_gray(path: Path) -> np.ndarray:
@@ -253,7 +305,9 @@ class CASSTableOCREngine:
         lbl = self.tag_classes[best]
         if lbl != "HAN_GLOSS" and float(pr[best]) >= 0.45:
             return lbl
-        # Route Chinese gloss cell to FlagRain han_glyph / horizontal rec
+        # Route Chinese gloss cell to FlagRain horizontal rec / han_glyph,
+        # checking horizontal rec FIRST for Leipzig uppercase tags (e.g., P1, P2, TOP, LOC, NEG, PL, INS, NOM, DEF, COM, MV, LNK)
+        # so cross-font ASCII tags are never misread by `han_glyph.onnx` as a Chinese character.
         if self.han_eng is None:
             return ""
         ys, xs = np.nonzero(ink > 0.25)
@@ -261,17 +315,33 @@ class CASSTableOCREngine:
             return ""
         crop_ink = ink[ys.min():ys.max() + 1, xs.min():xs.max() + 1]
         ch, cw = crop_ink.shape
-        # Single square Chinese character -> han_glyph.onnx
-        if self.han_eng.extra and self.han_eng.extra.han_glyph is not None and cw <= ch * 1.45:
+
+        # Try tight horizontal `rec.onnx` first to catch cross-font Leipzig tags & multi-char glosses cleanly
+        pad_y = max(4, int(round(ch * 0.25)))
+        pad_x = max(6, int(round(ch * 0.30)))
+        padded = np.pad(crop_ink, ((pad_y, pad_y), (pad_x, pad_x)), constant_values=0.0)
+        gray_tight = np.clip(255.0 * (1.0 - padded), 0, 255).astype(np.uint8)
+        rec_res = self.han_eng.line_result(gray_tight, vertical=False)
+        rec_txt = (rec_res.get("text") or "").strip()
+
+        # If `rec.onnx` recognizes a clean ASCII/Leipzig tag (including unambiguous 1-char OCR confusions)
+        norm_rec = normalize_leipzig_gloss_text(rec_txt)
+        if norm_rec and norm_rec in _LEIPZIG_STANDARD_TAGS:
+            return norm_rec
+
+        # Single square Chinese character -> prefer `han_glyph.onnx` when rec didn't find multi-char/tag
+        if (
+            self.han_eng.extra
+            and self.han_eng.extra.han_glyph is not None
+            and cw <= ch * 1.45
+            and (len(norm_rec) <= 1 or all(0x4E00 <= ord(c) <= 0x9FFF for c in norm_rec))
+        ):
             p = self.han_eng.extra.han_glyph.predict(crop_ink)
             if p is not None:
                 top = self.han_eng.extra.han_glyph.rank(p, 1)
-                if top:
+                if top and float(top[0][1]) >= 0.45:
                     return self.han_eng.charset[top[0][0]]
-        # Multi-character Chinese gloss -> horizontal rec.onnx
-        gray_u8 = np.clip(255.0 * (1.0 - ink), 0, 255).astype(np.uint8)
-        res = self.han_eng.line_result(gray_u8, vertical=False)
-        return (res.get("text") or "").strip()
+        return norm_rec
 
     def recognize_horizontal_line(self, ink: np.ndarray) -> str:
         if self.han_eng is None or is_empty_ink(ink):

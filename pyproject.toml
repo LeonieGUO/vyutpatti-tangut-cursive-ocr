@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vyutpatti-tangut-ocr"
-version = "2.1.0"
+version = "2.2.0"
 description = "Specialized Tangut (西夏文) OCR suite: cursive/Khara-Khoto manuscript residual adaptation and CASS four-line/three-line interlinear table structured OCR"
 readme = "README.md"
 license = { text = "MIT" }
@@ -17,6 +17,13 @@ dependencies = [
   "pillow>=10.0",
   "pymupdf>=1.24",
   "huggingface_hub>=0.24",
+]
+
+[project.optional-dependencies]
+llm = [
+  "torch>=2.2",
+  "transformers>=4.46",
+  "accelerate>=0.34",
 ]
 
 [project.scripts]
