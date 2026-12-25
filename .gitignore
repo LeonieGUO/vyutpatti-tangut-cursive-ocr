@@ -5,6 +5,15 @@ __pycache__/
 dist/
 build/
 *.egg-info/
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*credentials*
+*secret*
 cursive_data/
+cass_table_data/
 *.onnx
 *.npz
+*.pdf

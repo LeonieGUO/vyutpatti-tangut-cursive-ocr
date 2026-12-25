@@ -1,11 +1,11 @@
 cff-version: 1.2.0
-message: "If you use this cursive Tangut OCR adapter or codebase in your research, please cite it as below."
-title: "Vyutpatti-Tangut-Cursive-OCR: Cursive Tangut Optical Character Recognition Residual Model"
-version: "1.0.0"
-date-released: "2026-12-23"
+message: "If you use Vyutpatti-Tangut-OCR or its adapters in your research, please cite it as below."
+title: "Vyutpatti-Tangut-OCR: Cursive Manuscript & CASS Interlinear Table OCR Suite for Tangut"
+version: "2.0.0"
+date-released: "2026-12-25"
 license: "MIT"
-repository-code: "https://github.com/LeonieGUO/vyutpatti-tangut-cursive-ocr"
-url: "https://huggingface.co/XiajieGuo/vyutpatti-tangut-cursive-ocr"
+repository-code: "https://github.com/LeonieGUO/vyutpatti-tangut-ocr"
+url: "https://huggingface.co/XiajieGuo/vyutpatti-tangut-ocr"
 authors:
   - family-names: "Guo"
     given-names: "Xiajie"
@@ -15,6 +15,8 @@ keywords:
   - tangut
   - xixia
   - cursive-tangut
+  - interlinear-gloss
+  - table-ocr
   - ocr
   - historical-documents
   - digital-humanities

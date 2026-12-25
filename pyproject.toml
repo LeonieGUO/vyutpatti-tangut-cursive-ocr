@@ -3,9 +3,9 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "vyutpatti-tangut-cursive-ocr"
-version = "1.0.0"
-description = "Cursive Tangut (西夏草書) optical character recognition residual model and evaluation suite"
+name = "vyutpatti-tangut-ocr"
+version = "2.0.0"
+description = "Specialized Tangut (西夏文) OCR suite: cursive/Khara-Khoto manuscript residual adaptation and CASS four-line/three-line interlinear table structured OCR"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.10"
@@ -18,6 +18,11 @@ dependencies = [
   "pymupdf>=1.24",
   "huggingface_hub>=0.24",
 ]
+
+[project.scripts]
+vyutpatti-tangut-cursive-ocr = "vyutpatti_tangut_ocr.flagrain_cursive_ocr:main"
+vyutpatti-tangut-table-ocr = "vyutpatti_tangut_ocr.cass_table_ocr:main"
+vyutpatti-tangut-download = "vyutpatti_tangut_ocr.download_weights:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
