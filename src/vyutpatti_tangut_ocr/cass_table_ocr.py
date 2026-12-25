@@ -44,6 +44,13 @@ from .cass_grid import (
 from .cass_phonology import (
     TangutPhonologyLexicon,
     joint_decode_column,
+    joint_decode_multi_glyph,
+    normalize_gong_phon,
+    normalize_rhyme,
+)
+from .sequence_ocr import (
+    ScriptConstrainedSeqOCR,
+    fuse_candidate_lists,
 )
 from .train_cass_table_ocr import (
     GLOSS_TAGS,
@@ -119,8 +126,10 @@ class CASSTableOCREngine:
         self.gate_ceil = float(hp[4])
         self.gate_span = float(hp[5])
 
-        # Optional FlagRain Engine for Chinese single-char glosses (`han_glyph.onnx`) & merged sentence lines (`rec.onnx`)
+        # Optional FlagRain Engine for Chinese single-char glosses (`han_glyph.onnx`),
+        # merged sentence lines (`rec.onnx`), and script-constrained IPA/Rhyme/IAST sequence OCR.
         self.han_eng = None
+        self.seq_ocr: Optional[ScriptConstrainedSeqOCR] = None
         repo_web = self.fg_home / "tangut-mixocr" / "web"
         if enable_han_engine and repo_web.exists():
             if str(repo_web) not in sys.path:
@@ -129,8 +138,10 @@ class CASSTableOCREngine:
                 from app.engine import Engine  # type: ignore
 
                 self.han_eng = Engine(model_dir=self.model_dir, threads=threads, use_lm=False, use_nnlm=False)
+                self.seq_ocr = ScriptConstrainedSeqOCR(self.han_eng)
             except Exception:
                 self.han_eng = None
+                self.seq_ocr = None
 
     def _row_glyph_conf(self, inks: List[np.ndarray]) -> Tuple[float, float]:
         sqs = []
@@ -189,7 +200,18 @@ class CASSTableOCREngine:
         lg = np.append(v, 1.0) @ self.ipa_W
         pr = softmax_logits(lg[None, :], temp=0.12)[0]
         idxs = np.argsort(-pr)[:top_k]
-        return [(self.ipa_classes[int(j)], float(pr[int(j)])) for j in idxs]
+        local_cands = [(self.ipa_classes[int(j)], float(pr[int(j)])) for j in idxs]
+        if self.seq_ocr is not None:
+            seq_cands = self.seq_ocr.recognize_ipa_topk(ink, top_k=top_k)
+            return fuse_candidate_lists(
+                local_cands,
+                seq_cands,
+                local_weight=0.52,
+                seq_weight=0.48,
+                top_k=top_k,
+                norm_fn=normalize_gong_phon,
+            )
+        return local_cands
 
     def recognize_rhyme_topk(self, ink: np.ndarray, top_k: int = 5) -> List[Tuple[str, float]]:
         if is_empty_ink(ink):
@@ -198,7 +220,28 @@ class CASSTableOCREngine:
         lg = np.append(v, 1.0) @ self.rhyme_W
         pr = softmax_logits(lg[None, :], temp=0.12)[0]
         idxs = np.argsort(-pr)[:top_k]
-        return [(self.rhyme_classes[int(j)], float(pr[int(j)])) for j in idxs]
+        local_cands = [(self.rhyme_classes[int(j)], float(pr[int(j)])) for j in idxs]
+        if self.seq_ocr is not None:
+            seq_cands = self.seq_ocr.recognize_rhyme_topk(ink, top_k=top_k)
+            return fuse_candidate_lists(
+                local_cands,
+                seq_cands,
+                local_weight=0.45,
+                seq_weight=0.55,
+                top_k=top_k,
+                norm_fn=normalize_rhyme,
+            )
+        return local_cands
+
+    def recognize_iast_cell(self, ink: np.ndarray) -> str:
+        """Recognize a Sanskrit IAST transliteration cell using script-constrained CTC beam search."""
+        if is_empty_ink(ink):
+            return ""
+        if self.seq_ocr is not None:
+            cands = self.seq_ocr.recognize_iast_topk(ink, top_k=3)
+            if cands:
+                return cands[0][0]
+        return self.recognize_horizontal_line(ink)
 
     def recognize_gloss_cell(self, ink: np.ndarray) -> str:
         if is_empty_ink(ink):
@@ -262,12 +305,19 @@ class CASSTableOCREngine:
         res = self.han_eng.line_result(gray_u8, vertical=False)
         return (res.get("text") or "").strip()
 
-    def process_page(self, gray: np.ndarray, *, deskew: bool = True, include_crops: bool = False) -> Dict:
+    def process_page(
+        self,
+        gray: np.ndarray,
+        *,
+        deskew: bool = True,
+        include_crops: bool = False,
+        allow_borderless: bool = True,
+    ) -> Dict:
         """Process a single scanned/rendered page containing CASS interlinear tables."""
         t0 = time.perf_counter()
         if deskew:
             gray = deskew_gray(gray)
-        tables, h_mask, v_mask = detect_tables_and_cells(gray)
+        tables, h_mask, v_mask = detect_tables_and_cells(gray, allow_borderless=allow_borderless)
 
         out_tables = []
         for ti, tab in enumerate(tables):
@@ -285,9 +335,24 @@ class CASSTableOCREngine:
                 })
 
             # Group aligned interlinear stanzas (each starting at TANGUT row)
+            # Also record leading orphan rows (before the first TANGUT row) so multi-page
+            # PDF processing can stitch stanzas split across page boundaries.
             stanzas = []
             prose_blocks = []
+            leading_orphan_rows = []
             idx = 0
+            while idx < len(parsed_rows) and parsed_rows[idx]["role"] != "TANGUT":
+                pr = parsed_rows[idx]
+                if pr["role"] in ("RECON_IPA", "RHYME_NUM", "GLOSS_ZH", "SANSKRIT_IAST", "FREE_TRANS"):
+                    leading_orphan_rows.append(self._serialize_aux_row(pr))
+                if pr["role"] in ("FREE_TRANS", "PROSE_BLOCK") and len(pr["inks"]) == 1:
+                    prose_blocks.append({
+                        "row": pr["row"],
+                        "role": pr["role"],
+                        "text": self.recognize_horizontal_line(pr["inks"][0]),
+                    })
+                idx += 1
+
             while idx < len(parsed_rows):
                 pr = parsed_rows[idx]
                 if pr["role"] == "TANGUT":
@@ -301,7 +366,9 @@ class CASSTableOCREngine:
                             break
                         grp[rl] = parsed_rows[k]
                         k += 1
-                    stanzas.append(self._decode_stanza(grp, include_crops=include_crops))
+                    stanza = self._decode_stanza(grp, include_crops=include_crops)
+                    stanza["present_roles"] = [r for r in ("TANGUT", "RECON_IPA", "RHYME_NUM", "GLOSS_ZH", "SANSKRIT_IAST", "FREE_TRANS") if r in grp]
+                    stanzas.append(stanza)
                     idx = k
                 else:
                     if pr["role"] in ("FREE_TRANS", "PROSE_BLOCK") and len(pr["inks"]) == 1:
@@ -315,8 +382,10 @@ class CASSTableOCREngine:
             out_tables.append({
                 "table_index": ti,
                 "bbox": list(tab["bbox"]),
+                "borderless": bool(tab.get("borderless", False)),
                 "stanzas": stanzas,
                 "prose_blocks": prose_blocks,
+                "leading_orphan_rows": leading_orphan_rows,
             })
 
         return {
@@ -326,6 +395,29 @@ class CASSTableOCREngine:
             "seconds": round(time.perf_counter() - t0, 2),
         }
 
+    def _serialize_aux_row(self, pr: Dict) -> Dict:
+        """Recognize an orphan auxiliary row at the top of a page for cross-page stanza stitching."""
+        role = pr["role"]
+        if role == "FREE_TRANS" and pr["inks"]:
+            return {"role": role, "text": self.recognize_horizontal_line(pr["inks"][0]), "cells": []}
+        cells = []
+        for ci, (bbox, ink) in enumerate(zip(pr["bboxes"], pr["inks"])):
+            cx = 0.5 * (bbox[0] + bbox[2])
+            if role == "RECON_IPA":
+                cands = self.recognize_ipa_topk(ink, top_k=5)
+                val = cands[0][0] if cands else ""
+            elif role == "RHYME_NUM":
+                cands = self.recognize_rhyme_topk(ink, top_k=3)
+                val = cands[0][0] if cands else ""
+            elif role == "SANSKRIT_IAST":
+                val = self.recognize_iast_cell(ink)
+            elif role == "GLOSS_ZH":
+                val = self.recognize_gloss_cell(ink)
+            else:
+                val = ""
+            cells.append({"idx": ci, "bbox": list(bbox), "cx": cx, "text": val})
+        return {"role": role, "text": "", "cells": cells}
+
     def _decode_stanza(self, grp: Dict, *, include_crops: bool = False) -> Dict:
         t_row = grp["TANGUT"]
         r_row = grp.get("RECON_IPA")
@@ -334,21 +426,52 @@ class CASSTableOCREngine:
         skt_row = grp.get("SANSKRIT_IAST")
         ft_row = grp.get("FREE_TRANS")
 
-        def _match_aux(aux_row, cx: float) -> Optional[np.ndarray]:
+        def _match_aux_with_idx(aux_row, cx: float) -> Tuple[Optional[int], Optional[np.ndarray]]:
             if aux_row is None:
-                return None
-            for bbox, ink in zip(aux_row["bboxes"], aux_row["inks"]):
+                return None, None
+            for ai, (bbox, ink) in enumerate(zip(aux_row["bboxes"], aux_row["inks"])):
                 if bbox[0] - 4 <= cx <= bbox[2] + 4:
-                    return ink
-            return None
+                    return ai, ink
+            return None, None
+
+        # Precompute merged-cell span coverage for GLOSS_ZH / SANSKRIT_IAST so `colspan >= 2`
+        # cells are recognized ONCE and grouped cleanly without duplicate gloss output.
+        gloss_cache: Dict[Tuple[str, int], str] = {}
+        span_members: Dict[Tuple[str, int], List[int]] = {}
+        col_gloss_key: List[Optional[Tuple[str, int]]] = []
+        for ci, bbox in enumerate(t_row["bboxes"]):
+            cx = 0.5 * (bbox[0] + bbox[2])
+            g_idx, _ = _match_aux_with_idx(g_row, cx)
+            s_idx, _ = _match_aux_with_idx(skt_row, cx)
+            key: Optional[Tuple[str, int]] = None
+            if g_idx is not None:
+                key = ("GLOSS_ZH", g_idx)
+            elif s_idx is not None:
+                key = ("SANSKRIT_IAST", s_idx)
+            col_gloss_key.append(key)
+            if key is not None:
+                span_members.setdefault(key, []).append(ci)
+
+        def _get_gloss_text(key: Optional[Tuple[str, int]], g_ink: Optional[np.ndarray], skt_ink: Optional[np.ndarray]) -> str:
+            if key is None:
+                return ""
+            if key not in gloss_cache:
+                if key[0] == "GLOSS_ZH" and g_ink is not None:
+                    gloss_cache[key] = self.recognize_gloss_cell(g_ink)
+                elif key[0] == "SANSKRIT_IAST" and skt_ink is not None:
+                    gloss_cache[key] = self.recognize_iast_cell(skt_ink)
+                else:
+                    gloss_cache[key] = ""
+            return gloss_cache[key]
 
         columns = []
         for ci, (bbox, t_ink) in enumerate(zip(t_row["bboxes"], t_row["inks"])):
             cx = 0.5 * (bbox[0] + bbox[2])
-            ipa_ink = _match_aux(r_row, cx)
-            rh_ink = _match_aux(rh_row, cx)
-            gl_ink = _match_aux(g_row, cx)
-            skt_ink = _match_aux(skt_row, cx)
+            _, ipa_ink = _match_aux_with_idx(r_row, cx)
+            _, rh_ink = _match_aux_with_idx(rh_row, cx)
+            _, gl_ink = _match_aux_with_idx(g_row, cx)
+            _, skt_ink = _match_aux_with_idx(skt_row, cx)
+            g_key = col_gloss_key[ci]
 
             seg = segment_tangut_cell(t_ink)
             if seg["special"] == "" and (ipa_ink is None or is_empty_ink(ipa_ink)):
@@ -367,31 +490,32 @@ class CASSTableOCREngine:
                 })
                 continue
 
+            gl_txt = _get_gloss_text(g_key, gl_ink, skt_ink)
+            span_cols = span_members.get(g_key, [ci]) if g_key is not None else [ci]
+            span_len = len(span_cols)
+            span_pos = span_cols.index(ci) if ci in span_cols else 0
+            span_id = f"{g_key[0]}:{g_key[1]}" if (g_key is not None and span_len >= 2) else None
+
             # Multi-glyph cell (e.g. dhāraṇī double-glyph syllable like `kjwi¹njɨ²`)
+            # Upgraded to use phonological joint decoding against IPA candidates!
             if len(seg["glyph_inks"]) >= 2:
-                chars = []
-                ipas = []
-                vis_probs = []
-                for g_ink in seg["glyph_inks"]:
-                    cands = self.recognize_tangut_glyph_topk(g_ink, top_k=12)
-                    if cands:
-                        ch0, p0 = cands[0]
-                        chars.append(ch0)
-                        vis_probs.append(p0)
-                        ent = self.lexicon.by_char.get(ch0)
-                        ipas.append(ent["g"][0] + ({"1": "¹", "2": "²"}.get(ent["t"][0], "") if ent["t"] else "") if (ent and ent["g"]) else "?")
-                skt_txt = self.recognize_horizontal_line(skt_ink) if skt_ink is not None else ""
-                gl_txt = self.recognize_gloss_cell(gl_ink) if gl_ink is not None else skt_txt
+                g_cands_list = [self.recognize_tangut_glyph_topk(g_ink, top_k=12) for g_ink in seg["glyph_inks"]]
+                ipa_cands = self.recognize_ipa_topk(ipa_ink, top_k=6) if ipa_ink is not None else None
+                chars, vis_probs, final_ipa, repaired = joint_decode_multi_glyph(g_cands_list, ipa_cands, self.lexicon)
                 col_rec = {
                     "col": ci,
                     "type": "MULTI_GLYPH",
                     "char": "".join(chars),
                     "vis_prob": round(float(np.mean(vis_probs)) if vis_probs else 0.0, 4),
-                    "ipa": "".join(ipas),
+                    "ipa": final_ipa,
                     "rhyme": "",
                     "gloss": gl_txt,
-                    "qa": "green" if (vis_probs and min(vis_probs) >= 0.75) else "yellow",
-                    "repaired": [],
+                    "qa": "green" if (vis_probs and min(vis_probs) >= 0.75 and not repaired) else "yellow",
+                    "repaired": repaired,
+                    "gloss_span_id": span_id,
+                    "gloss_span_len": span_len,
+                    "gloss_span_pos": span_pos,
+                    "bbox": list(bbox),
                 }
                 if include_crops:
                     col_rec["crop_b64"] = _ink_to_png_b64(t_ink)
@@ -403,15 +527,16 @@ class CASSTableOCREngine:
             t_cands = self.recognize_tangut_glyph_topk(g_ink, top_k=24)
             ipa_cands = self.recognize_ipa_topk(ipa_ink, top_k=8) if ipa_ink is not None else None
             rh_cands = self.recognize_rhyme_topk(rh_ink, top_k=5) if rh_ink is not None else None
-            gl_txt = self.recognize_gloss_cell(gl_ink) if gl_ink is not None else (
-                self.recognize_horizontal_line(skt_ink) if skt_ink is not None else ""
-            )
 
             dec = joint_decode_column(t_cands, ipa_cands, rh_cands, gl_txt, self.lexicon)
             dec["col"] = ci
             dec["type"] = "GLYPH"
             dec["has_punct_right"] = seg["has_punct_right"]
             dec["has_footnote"] = seg["has_footnote"]
+            dec["gloss_span_id"] = span_id
+            dec["gloss_span_len"] = span_len
+            dec["gloss_span_pos"] = span_pos
+            dec["bbox"] = list(bbox)
             if include_crops:
                 dec["crop_b64"] = _ink_to_png_b64(t_ink)
                 if ipa_ink is not None and not is_empty_ink(ipa_ink):
@@ -436,21 +561,144 @@ class CASSTableOCREngine:
 
 
 # ---------------------------------------------------------------------------
-# Exporters: Leipzig `gloss`, LaTeX `expex`, LaTeX `gb4e`, Interactive Audit HTML
+# Cross-Page Stanza Stitching & Exporters (Leipzig, LaTeX expex/gb4e, Audit HTML)
 # ---------------------------------------------------------------------------
+def stitch_cross_page_stanzas(pages_results: List[Dict]) -> List[Dict]:
+    """
+    Stitch interlinear stanzas split across consecutive page boundaries:
+    if page N ends with a stanza missing GLOSS_ZH/RHYME_NUM/FREE_TRANS and
+    page N+1 starts with matching leading orphan rows before its first TANGUT row,
+    attach those orphan rows onto page N's trailing stanza.
+    """
+    if len(pages_results) < 2:
+        return pages_results
+
+    for p_idx in range(len(pages_results) - 1):
+        cur_tables = pages_results[p_idx].get("tables") or []
+        nxt_tables = pages_results[p_idx + 1].get("tables") or []
+        if not cur_tables or not nxt_tables:
+            continue
+        last_tab = cur_tables[-1]
+        first_nxt_tab = nxt_tables[0]
+        if not last_tab.get("stanzas") or not first_nxt_tab.get("leading_orphan_rows"):
+            continue
+
+        tail_stanza = last_tab["stanzas"][-1]
+        present = set(tail_stanza.get("present_roles") or [])
+        orphans = first_nxt_tab["leading_orphan_rows"]
+
+        stitched_any = False
+        remaining_orphans = []
+        for orph in orphans:
+            role = orph["role"]
+            if role in present:
+                remaining_orphans.append(orph)
+                continue
+            if role == "FREE_TRANS" and not tail_stanza.get("free_translation") and orph.get("text"):
+                tail_stanza["free_translation"] = orph["text"]
+                present.add(role)
+                stitched_any = True
+            elif role in ("RECON_IPA", "RHYME_NUM", "GLOSS_ZH", "SANSKRIT_IAST") and orph.get("cells"):
+                # Align orphan cells by column X-overlap (or positional fallback)
+                for col in tail_stanza["columns"]:
+                    if col.get("type") not in ("GLYPH", "MULTI_GLYPH"):
+                        continue
+                    matched_txt = ""
+                    col_bbox = col.get("bbox")
+                    if col_bbox:
+                        ccx = 0.5 * (col_bbox[0] + col_bbox[2])
+                        for oc in orph["cells"]:
+                            ob = oc["bbox"]
+                            if ob[0] - 8 <= ccx <= ob[2] + 8:
+                                matched_txt = oc["text"]
+                                break
+                    elif col["col"] < len(orph["cells"]):
+                        matched_txt = orph["cells"][col["col"]]["text"]
+
+                    if matched_txt:
+                        if role == "RECON_IPA" and not col.get("ipa"):
+                            col["ipa"] = matched_txt
+                        elif role == "RHYME_NUM" and not col.get("rhyme"):
+                            col["rhyme"] = matched_txt
+                        elif role in ("GLOSS_ZH", "SANSKRIT_IAST") and not col.get("gloss"):
+                            col["gloss"] = matched_txt
+                present.add(role)
+                stitched_any = True
+            else:
+                remaining_orphans.append(orph)
+
+        if stitched_any:
+            tail_stanza["present_roles"] = sorted(present)
+            tail_stanza["stitched_across_page"] = True
+            first_nxt_tab["leading_orphan_rows"] = remaining_orphans
+
+    return pages_results
+
+
+_LATEX_SPECIALS = {
+    "\\": r"\textbackslash{}",
+    "&": r"\&",
+    "%": r"\%",
+    "$": r"\$",
+    "#": r"\#",
+    "_": r"\_",
+    "{": r"\{",
+    "}": r"\}",
+    "~": r"\textasciitilde{}",
+    "^": r"\textasciicircum{}",
+}
+
+
+def escape_latex(text: str) -> str:
+    """Escape LaTeX special characters while preserving Unicode Tangut, IPA, and `□`."""
+    if not text:
+        return ""
+    return "".join(_LATEX_SPECIALS.get(ch, ch) for ch in text)
+
+
 def _stanza_tokens(stanza: Dict) -> Tuple[List[str], List[str], List[str], List[str]]:
+    """
+    Build 1-to-1 aligned Leipzig/LaTeX token rows from a decoded stanza.
+    Consecutive columns sharing a merged `colspan >= 2` gloss cell (`gloss_span_id`)
+    are grouped into a single aligned compound word token (e.g. `char1char2` /
+    `ipa1-ipa2` / `rhyme1-rhyme2` / `gloss`) so glosses are never duplicated.
+    """
     t_toks, ipa_toks, rh_toks, gl_toks = [], [], [], []
-    for c in stanza["columns"]:
+    cols = stanza["columns"]
+    i = 0
+    while i < len(cols):
+        c = cols[i]
         if c["type"] == "SEP":
             t_toks.append("|")
             ipa_toks.append("|")
             rh_toks.append("|")
             gl_toks.append("|")
+            i += 1
             continue
+
+        span_id = c.get("gloss_span_id")
+        if span_id and c["type"] in ("GLYPH", "MULTI_GLYPH"):
+            grp = [c]
+            j = i + 1
+            while j < len(cols) and cols[j].get("gloss_span_id") == span_id and cols[j]["type"] in ("GLYPH", "MULTI_GLYPH"):
+                grp.append(cols[j])
+                j += 1
+            if len(grp) >= 2:
+                t_toks.append("".join(g.get("char") or "□" for g in grp))
+                ipa_toks.append("-".join(g.get("ipa") or "-" for g in grp))
+                rh_vals = [g.get("rhyme") or "-" for g in grp]
+                rh_toks.append("-".join(rh_vals) if any(r != "-" for r in rh_vals) else "-")
+                gl_val = next((g.get("gloss") for g in grp if g.get("gloss")), "-")
+                # Wrap multi-word gloss in braces for expex/gb4e single-slot alignment if it has spaces
+                gl_toks.append(gl_val.replace(" ", ".") if gl_val else "-")
+                i = j
+                continue
+
         t_toks.append(c.get("char") or "□")
         ipa_toks.append(c.get("ipa") or "-")
         rh_toks.append(c.get("rhyme") or "-")
-        gl_toks.append(c.get("gloss") or "-")
+        gl_toks.append((c.get("gloss") or "-").replace(" ", "."))
+        i += 1
     return t_toks, ipa_toks, rh_toks, gl_toks
 
 
@@ -489,19 +737,23 @@ def export_latex_expex(pages_results: List[Dict]) -> str:
                 t_toks, ipa_toks, rh_toks, gl_toks = _stanza_tokens(st)
                 if not t_toks:
                     continue
+                t_esc = [escape_latex(x) for x in t_toks]
+                ipa_esc = [escape_latex(x) for x in ipa_toks]
+                rh_esc = [escape_latex(x) for x in rh_toks]
+                gl_esc = [escape_latex(x) for x in gl_toks]
                 lines = [
                     "\\ex",
                     "\\begingl",
-                    f"\\gla {' '.join(t_toks)} //",
-                    f"\\glb {' '.join(ipa_toks)} //",
+                    f"\\gla {' '.join(t_esc)} //",
+                    f"\\glb {' '.join(ipa_esc)} //",
                 ]
                 if any(r != "-" and r != "|" for r in rh_toks):
-                    lines.append(f"\\glc {' '.join(rh_toks)} //")
-                    lines.append(f"\\glc {' '.join(gl_toks)} //")
+                    lines.append(f"\\glc {' '.join(rh_esc)} //")
+                    lines.append(f"\\glc {' '.join(gl_esc)} //")
                 else:
-                    lines.append(f"\\glc {' '.join(gl_toks)} //")
+                    lines.append(f"\\glc {' '.join(gl_esc)} //")
                 if st.get("free_translation"):
-                    lines.append(f"\\glft {st['free_translation']} //")
+                    lines.append(f"\\glft {escape_latex(st['free_translation'])} //")
                 lines.extend(["\\endgl", "\\xe"])
                 blocks.append("\n".join(lines))
     return "\n\n".join(blocks)
@@ -517,15 +769,18 @@ def export_latex_gb4e(pages_results: List[Dict]) -> str:
                 t_toks, ipa_toks, _, gl_toks = _stanza_tokens(st)
                 if not t_toks:
                     continue
+                t_esc = [escape_latex(x) for x in t_toks]
+                ipa_esc = [escape_latex(x) for x in ipa_toks]
+                gl_esc = [escape_latex(x) for x in gl_toks]
                 lines = [
                     "\\begin{exe}",
                     "\\ex",
-                    f"\\glll {' '.join(t_toks)} \\\\",
-                    f"      {' '.join(ipa_toks)} \\\\",
-                    f"      {' '.join(gl_toks)} \\\\",
+                    f"\\glll {' '.join(t_esc)} \\\\",
+                    f"      {' '.join(ipa_esc)} \\\\",
+                    f"      {' '.join(gl_esc)} \\\\",
                 ]
                 if st.get("free_translation"):
-                    lines.append(f"\\glt `{st['free_translation']}'")
+                    lines.append(f"\\glt `{escape_latex(st['free_translation'])}'")
                 lines.append("\\end{exe}")
                 blocks.append("\n".join(lines))
     return "\n\n".join(blocks)
@@ -537,37 +792,59 @@ def export_audit_html(pages_results: List[Dict]) -> str:
     for p_idx, page in enumerate(pages_results, 1):
         for tab in page["tables"]:
             for s_idx, st in enumerate(tab["stanzas"], 1):
-                cells_html = []
-                for c in st["columns"]:
+                top_cells = []
+                gloss_cells = []
+                cols = st["columns"]
+                ci = 0
+                while ci < len(cols):
+                    c = cols[ci]
                     qa = c.get("qa", "green")
                     counts[qa] = counts.get(qa, 0) + 1
                     cls = f"cell qa-{qa}"
                     img_tag = f"<img src='{c['crop_b64']}' />" if c.get("crop_b64") else ""
                     rep = f"<div class='rep'>{html.escape(', '.join(c.get('repaired', [])))}</div>" if c.get("repaired") else ""
-                    cells_html.append(
+                    var = "<div class='var'>variant preserved</div>" if c.get("variant_preserved") else ""
+                    top_cells.append(
                         f"<td class='{cls}'>{img_tag}"
                         f"<div class='t'>{html.escape(c.get('char',''))}</div>"
                         f"<div class='p'>{html.escape(c.get('ipa',''))}</div>"
-                        f"<div class='r'>{html.escape(c.get('rhyme',''))}</div>"
-                        f"<div class='g'>{html.escape(c.get('gloss',''))}</div>{rep}</td>"
+                        f"<div class='r'>{html.escape(c.get('rhyme',''))}</div>{rep}{var}</td>"
                     )
+                    ci += 1
+
+                # Second row for glosses honoring merged colspan >= 2 cleanly
+                gi = 0
+                while gi < len(cols):
+                    c = cols[gi]
+                    sid = c.get("gloss_span_id")
+                    span = 1
+                    if sid:
+                        while gi + span < len(cols) and cols[gi + span].get("gloss_span_id") == sid:
+                            span += 1
+                    gtxt = html.escape(c.get("gloss", ""))
+                    span_attr = f" colspan='{span}'" if span > 1 else ""
+                    gloss_cells.append(f"<td class='gcell'{span_attr}>{gtxt}</td>")
+                    gi += span
+
                 ft = html.escape(st.get("free_translation", ""))
+                badge = " · [stitched]" if st.get("stitched_across_page") else ""
                 rows_html.append(
-                    f"<h3>Page {p_idx} · Table {tab['table_index']+1} · Stanza {s_idx}</h3>"
-                    f"<table><tr>{''.join(cells_html)}</tr></table>"
+                    f"<h3>Page {p_idx} · Table {tab['table_index']+1} · Stanza {s_idx}{badge}</h3>"
+                    f"<table><tr>{''.join(top_cells)}</tr><tr>{''.join(gloss_cells)}</tr></table>"
                     + (f"<p class='ft'>{ft}</p>" if ft else "")
                 )
 
     return (
         "<!doctype html><html><head><meta charset='utf-8'><title>Vyutpatti-Tangut-OCR QA Audit</title>"
         "<style>body{font-family:system-ui,sans-serif;max-width:1280px;margin:24px auto;padding:0 16px}"
-        "table{border-collapse:collapse;margin-bottom:8px}td.cell{border:1px solid #cbd5e1;padding:6px;text-align:center;vertical-align:top;min-width:54px}"
+        "table{border-collapse:collapse;margin-bottom:8px}td.cell,td.gcell{border:1px solid #cbd5e1;padding:6px;text-align:center;vertical-align:top;min-width:54px}"
+        "td.gcell{background:#f8fafc;font-size:13px;font-weight:600}"
         "td.qa-green{background:#f0fdf4}td.qa-yellow{background:#fefce8}td.qa-red{background:#fef2f2;border:2px solid #ef4444}"
         "img{max-height:36px;display:block;margin:0 auto 4px}.t{font-size:20px}.p{font-family:serif;font-size:13px}"
-        ".r{color:#475569;font-size:11px}.g{font-size:13px;font-weight:600}.rep{font-size:10px;color:#b45309;margin-top:3px}"
+        ".r{color:#475569;font-size:11px}.rep{font-size:10px;color:#b45309;margin-top:3px}.var{font-size:10px;color:#0369a1;margin-top:2px}"
         ".ft{margin:0 0 18px;color:#1e293b;font-size:14px}</style></head><body>"
         f"<h1>Vyutpatti-Tangut-OCR · CASS Table QA Audit</h1>"
-        f"<p>Green (auto-verified): <b>{counts['green']}</b> · Yellow (auto-repaired): <b>{counts['yellow']}</b> · Red (manual check): <b>{counts['red']}</b></p>"
+        f"<p>Green (auto-verified): <b>{counts['green']}</b> · Yellow (auto-repaired/review): <b>{counts['yellow']}</b> · Red (manual check): <b>{counts['red']}</b></p>"
         + "\n".join(rows_html)
         + "</body></html>"
     )
@@ -583,17 +860,25 @@ def main() -> None:
     ap.add_argument("--out", type=Path, help="Write primary output to file")
     ap.add_argument("--audit-html", type=Path, help="Write interactive Red/Yellow/Green QA audit HTML")
     ap.add_argument("--no-deskew", action="store_true")
-    ap.add_argument("--no-han", action="store_true", help="Disable FlagRain Chinese gloss/translation engine")
+    ap.add_argument("--no-borderless", action="store_true", help="Disable borderless / three-line table fallback")
+    ap.add_argument("--no-stitch", action="store_true", help="Disable cross-page stanza stitching")
+    ap.add_argument("--no-han", action="store_true", help="Disable FlagRain Chinese gloss/translation & neural sequence engine")
     ap.add_argument("--threads", type=int, default=4)
     args = ap.parse_args()
 
     eng = CASSTableOCREngine(threads=args.threads, enable_han_engine=not args.no_han)
     include_crops = bool(args.audit_html)
+    allow_borderless = not args.no_borderless
     results = []
 
     for img_path in args.images:
         gray = imread_gray(img_path)
-        res = eng.process_page(gray, deskew=not args.no_deskew, include_crops=include_crops)
+        res = eng.process_page(
+            gray,
+            deskew=not args.no_deskew,
+            include_crops=include_crops,
+            allow_borderless=allow_borderless,
+        )
         res["source"] = img_path.name
         results.append(res)
 
@@ -604,9 +889,17 @@ def main() -> None:
             for pno in parse_page_range(args.pages, len(doc)):
                 pix = doc[pno - 1].get_pixmap(dpi=args.dpi, colorspace=pymupdf.csGRAY)
                 gray = np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.width).copy()
-                res = eng.process_page(gray, deskew=not args.no_deskew, include_crops=include_crops)
+                res = eng.process_page(
+                    gray,
+                    deskew=not args.no_deskew,
+                    include_crops=include_crops,
+                    allow_borderless=allow_borderless,
+                )
                 res["source"] = f"{args.pdf.name}#p{pno}"
                 results.append(res)
+
+    if not args.no_stitch and len(results) >= 2:
+        stitch_cross_page_stanzas(results)
 
     if args.format == "gloss":
         output_text = export_leipzig_gloss(results)

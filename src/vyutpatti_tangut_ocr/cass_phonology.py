@@ -103,8 +103,8 @@ def normalize_gong_phon(s: str, keep_diacritics: bool = False) -> str:
 
     res = "".join(out)
     res = re.sub(r"[¹²12?？\s.,;:]+", "", res)
-    # Normalize `·` / `ꞏ` (U+A78F Sinological dot) / `'` / `ʔ` glottal stop prefix -> standard `·` (U+00B7)
-    res = res.replace("\ua78f", "·").replace("'", "·").replace("ʔ", "·")
+    # Normalize `·` / `ꞏ` (U+A78F Sinological dot) / `ˑ` (U+02D1) / `'` / `ʔ` glottal stop prefix -> standard `·` (U+00B7)
+    res = res.replace("\ua78f", "·").replace("\u02d1", "·").replace("'", "·").replace("ʔ", "·")
     # Classic Gong `gia` / `kia` / `nia` / `tia` / `dia` / `lia` / `mia` / `pia` / `bia` before vowel -> `j`
     res = re.sub(r"([bcdfghklmnprstvwxzśźŋɣ])i([aeouə])", r"\1j\2", res)
     return unicodedata.normalize("NFC", res)
@@ -386,13 +386,19 @@ def joint_decode_column(
 
     # Bidirectional self-correction: Row 1 (locked Tangut) -> Row 2 (IPA) & Row 3 (Rhyme)
     final_ipa = raw_ipa
+    variant_preserved = False
+    ipa_minor_snap = False
     if raw_ipa and best_ch:
         canon_ipa, d_raw = lexicon.best_canonical_ipa(best_ch, raw_ipa)
-        # Only repair IPA when visual IPA confidence is uncertain (< 0.65) or has a genuine
-        # phonological discrepancy (d_raw > 0.15) while Tangut is high-confidence, preserving
-        # faithful book-specific orthography when visual IPA is already crisp and matches.
+        # Preserve authentic book-specific textual variants / alternative reconstructions when
+        # visual IPA recognition is crisp and high-confidence (>= 0.82) even if it diverges from lexicon.
         if canon_ipa and normalize_gong_phon(canon_ipa, True) != normalize_gong_phon(raw_ipa, True):
-            if (best_vis_p >= 0.72 and raw_ipa_prob < 0.65) or (best_vis_p >= 0.90 and 0.15 < d_raw <= 0.50 and raw_ipa_prob < 0.85):
+            norm_same = normalize_gong_phon(canon_ipa, False) == normalize_gong_phon(raw_ipa, False)
+            if raw_ipa_prob >= 0.82 and d_raw > 0.25:
+                variant_preserved = True
+            elif (best_vis_p >= 0.72 and raw_ipa_prob < 0.65) or (
+                best_vis_p >= 0.90 and 0.15 < d_raw <= 0.50 and raw_ipa_prob < 0.82
+            ):
                 _, raw_tone = strip_tone_and_punct(raw_ipa)
                 if raw_tone:
                     tone_sup = "¹" if raw_tone == "1" else "²"
@@ -400,21 +406,46 @@ def joint_decode_column(
                 else:
                     final_ipa = canon_ipa
                 repaired.append(f"ipa:{raw_ipa}->{final_ipa}")
+                if norm_same or d_raw <= 0.22:
+                    ipa_minor_snap = True
 
     final_rhyme = raw_rhyme
+    rhyme_minor_snap = False
     if raw_rhyme and raw_rhyme not in ("?", "？") and best_ch:
         canon_rh, exact = lexicon.best_canonical_rhyme(best_ch, raw_rhyme)
-        if not exact and canon_rh and ((best_vis_p >= 0.85 and raw_rhyme_prob < 0.88) or (best_vis_p >= 0.75 and raw_rhyme_prob < 0.55)):
-            # Repair rhyme via locked Tangut char when visual rhyme is uncertain or disagrees
+        if not exact and canon_rh and ((best_vis_p >= 0.85 and raw_rhyme_prob < 0.85) or (best_vis_p >= 0.75 and raw_rhyme_prob < 0.55)):
             top5_rhymes = {normalize_rhyme(r) for r, _ in (rhyme_cands or [])[:5]}
-            if canon_rh in top5_rhymes or raw_rhyme_prob < 0.55 or (len(canon_rh) == len(normalize_rhyme(raw_rhyme)) and sum(a != b for a, b in zip(canon_rh, normalize_rhyme(raw_rhyme))) <= 1):
+            nr_raw = normalize_rhyme(raw_rhyme)
+            one_char_diff = len(canon_rh) == len(nr_raw) and sum(a != b for a, b in zip(canon_rh, nr_raw)) <= 1
+            if canon_rh in top5_rhymes or raw_rhyme_prob < 0.55 or one_char_diff:
                 final_rhyme = canon_rh
                 repaired.append(f"rhyme:{raw_rhyme}->{final_rhyme}")
+                if canon_rh in top5_rhymes or one_char_diff:
+                    rhyme_minor_snap = True
 
-    # Assign QA tier
-    if best_d <= 0.25 and (not rhyme_cands or best_rh >= 0.55) and not repaired:
+    # Calibrated QA tier assignment:
+    # Avoid false yellow/red alarms when lexicon lacks rhyme metadata (best_rh == 0.25)
+    # or when a high-confidence Tangut glyph triggers only minor diacritic/digit normalization.
+    lex_ent = lexicon.by_char.get(best_ch)
+    rhyme_in_lex = bool(lex_ent and (lex_ent["r"] or lex_ent["t"]))
+    rhyme_missing_or_q = (not rhyme_cands) or (raw_rhyme in ("", "?", "？")) or (not rhyme_in_lex)
+    rhyme_ok = rhyme_missing_or_q or (best_rh >= 0.55)
+    tangut_rescued = best_ch != vis_top1
+
+    only_minor_repairs = (
+        (not tangut_rescued)
+        and (not variant_preserved)
+        and all(
+            (r.startswith("ipa:") and ipa_minor_snap) or (r.startswith("rhyme:") and rhyme_minor_snap)
+            for r in repaired
+        )
+    )
+
+    if (not tangut_rescued) and (not variant_preserved) and best_vis_p >= 0.78 and best_d <= 0.25 and rhyme_ok and (not repaired or only_minor_repairs):
         qa = "green"
-    elif best_d <= 0.45 and (best_vis_p >= 0.40 or best_rh >= 0.55):
+    elif (not variant_preserved) and best_d <= 0.45 and (best_vis_p >= 0.40 or best_rh >= 0.55):
+        qa = "yellow"
+    elif variant_preserved and best_vis_p >= 0.75:
         qa = "yellow"
     else:
         qa = "red"
@@ -434,4 +465,73 @@ def joint_decode_column(
         "phon_dist": round(best_d, 3),
         "qa": qa,
         "repaired": repaired,
+        "variant_preserved": variant_preserved,
     }
+
+
+def joint_decode_multi_glyph(
+    glyph_cands_list: List[List[Tuple[str, float]]],
+    ipa_cands: Optional[List[Tuple[str, float]]],
+    lexicon: TangutPhonologyLexicon,
+    *,
+    w_ipa: float = 3.5,
+) -> Tuple[List[str], List[float], str, List[str]]:
+    """
+    Jointly decode a multi-glyph cell (e.g., 2-character dhāraṇī transcription cell
+    such as `kjwi¹njɨ²`) by matching concatenated Tangut candidate readings against
+    observed IPA candidates.
+    """
+    import math
+
+    if not glyph_cands_list:
+        return [], [], "", []
+
+    # Fast exact beam over up to 3 glyphs (top-6 each)
+    beam: List[Tuple[float, List[str], List[float], List[str]]] = [(0.0, [], [], [])]
+    for g_cands in glyph_cands_list:
+        top = g_cands[:6]
+        if not top:
+            continue
+        next_beam = []
+        for sc, chs, probs, ipas in beam:
+            for ch, p in top:
+                ent = lexicon.by_char.get(ch)
+                g_ipa = (
+                    ent["g"][0] + ({"1": "¹", "2": "²"}.get(ent["t"][0], "") if ent["t"] else "")
+                    if (ent and ent["g"])
+                    else ""
+                )
+                next_beam.append((sc + math.log(max(float(p), 1e-6)), chs + [ch], probs + [float(p)], ipas + [g_ipa]))
+        next_beam.sort(key=lambda x: -x[0])
+        beam = next_beam[:24]
+
+    if not beam:
+        return [], [], "", []
+
+    raw_ipa = ipa_cands[0][0] if ipa_cands else ""
+    best_item = beam[0]
+    best_total = -1e18
+    for vis_sc, chs, probs, ipas in beam:
+        comb_ipa = "".join(ipas)
+        bonus = 0.0
+        if ipa_cands and comb_ipa:
+            best_s = -1e9
+            for r_str, p_r in ipa_cands[:6]:
+                d = phon_distance(comb_ipa, r_str)
+                s = (1.0 - 1.5 * d) * (0.45 + 0.55 * min(1.0, float(p_r) * 2.0))
+                if s > best_s:
+                    best_s = s
+            bonus = w_ipa * max(-0.6, best_s)
+        tot = vis_sc + bonus
+        if tot > best_total:
+            best_total = tot
+            best_item = (vis_sc, chs, probs, ipas)
+
+    _, chosen_chs, chosen_probs, chosen_ipas = best_item
+    vis_top1_chs = [gc[0][0] for gc in glyph_cands_list if gc]
+    repaired: List[str] = []
+    if chosen_chs != vis_top1_chs:
+        repaired.append(f"multi_tangut:{''.join(vis_top1_chs)}->{''.join(chosen_chs)}")
+
+    final_ipa = raw_ipa if raw_ipa else "".join(i or "?" for i in chosen_ipas)
+    return chosen_chs, chosen_probs, final_ipa, repaired

@@ -374,8 +374,21 @@ def softmax_maxp(scores: np.ndarray, temp: float = 2.0) -> np.ndarray:
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Train Vyutpatti local Cursive Tangut OCR adapter (mixocr-v4.9-cursive).")
+    ap = argparse.ArgumentParser(description="Train Vyutpatti local Cursive Tangut OCR adapter (mixocr-v4.9-cursive-v2).")
     ap.add_argument("--refresh-data", action="store_true", help="Re-download BabelStone HTML and images")
+    ap.add_argument(
+        "--manuscript-manifest",
+        type=Path,
+        default=None,
+        help="Optional JSON manifest of external aligned handwritten glyph crops (with `glyphs` list: `file`, `gold_char`, optional `witness`)",
+    )
+    ap.add_argument(
+        "--printed-negatives-dir",
+        type=Path,
+        default=None,
+        help="Optional directory of real scanned woodblock/printed single-glyph images (`<U+17XXX>_*.png`) to harden printed-vs-cursive domain gate",
+    )
+    ap.add_argument("--max-per-char", type=int, default=18, help="Max external handwritten samples per character for class balance")
     ap.add_argument("--threads", type=int, default=4)
     args = ap.parse_args()
 
@@ -490,6 +503,44 @@ def main() -> None:
                 "urls": [ex["url"] for ex in valid_examples],
             })
 
+    # Optional v2 external handwritten manuscript glyph manifest (reproducible witness adaptation)
+    ext_total = 0
+    if args.manuscript_manifest and args.manuscript_manifest.exists():
+        ext_root = args.manuscript_manifest.parent
+        ext_data = json.loads(args.manuscript_manifest.read_text(encoding="utf-8"))
+        ext_items = ext_data.get("glyphs", ext_data) if isinstance(ext_data, dict) else ext_data
+        per_char_ext: Dict[int, int] = {}
+        for item in ext_items:
+            ch = item.get("gold_char") or item.get("char") or ""
+            rel_f = item.get("file") or ""
+            if not ch or ch not in char2idx or not rel_f:
+                continue
+            cid = char2idx[ch]
+            if per_char_ext.get(cid, 0) >= args.max_per_char:
+                continue
+            p = Path(rel_f) if Path(rel_f).is_absolute() else (ext_root / rel_f)
+            if not p.exists():
+                continue
+            img = cv2.imdecode(np.fromfile(str(p), np.uint8), cv2.IMREAD_GRAYSCALE)
+            if img is None:
+                continue
+            x96 = square(recognition_ink(img, robust=True))
+            if x96 is None:
+                continue
+            pid = len(orig_imgs)
+            orig_imgs.append(x96)
+            orig_cids.append(cid)
+            orig_files.append(str(rel_f))
+            stress_imgs.append(stress_test_warp(x96))
+            per_char_ext[cid] = per_char_ext.get(cid, 0) + 1
+            ext_total += 1
+            # 4 strong calligraphic brush views for external manuscript samples
+            for a in brush_augmentations(x96)[:4]:
+                aug_imgs.append(a)
+                aug_cids.append(cid)
+                aug_parent.append(pid)
+        print(f"    Added external manuscript specimens: {ext_total} ({len(per_char_ext)} chars)")
+
     orig_sc, orig_be, orig_ee = run_3view_batch(orig_imgs)
     stress_sc, stress_be, stress_ee = run_3view_batch(stress_imgs)
     aug_sc, aug_be, aug_ee = run_batch(aug_imgs)
@@ -543,6 +594,28 @@ def main() -> None:
             if x96 is not None:
                 neg_imgs.append(x96)
                 neg_cids.append(cid)
+    # Optional real scanned woodblock/printed glyph negative controls to harden domain gate against degraded woodblocks
+    real_woodblock_negs = 0
+    if args.printed_negatives_dir and args.printed_negatives_dir.exists():
+        for p in sorted(args.printed_negatives_dir.rglob("*")):
+            if p.suffix.lower() not in (".png", ".jpg", ".jpeg", ".webp"):
+                continue
+            m_cp = re.search(r"1[78][0-9A-Fa-f]{3}", p.stem)
+            if not m_cp:
+                continue
+            ch = chr(int(m_cp.group(0), 16))
+            if ch not in char2idx:
+                continue
+            img = cv2.imdecode(np.fromfile(str(p), np.uint8), cv2.IMREAD_GRAYSCALE)
+            if img is None:
+                continue
+            x96 = square(recognition_ink(img, robust=True))
+            if x96 is not None:
+                neg_imgs.append(x96)
+                neg_cids.append(char2idx[ch])
+                real_woodblock_negs += 1
+        if real_woodblock_negs:
+            print(f"    Added real woodblock negative controls: {real_woodblock_negs}")
     neg_sc, neg_be, neg_ee = run_3view_batch(neg_imgs)
     neg_cids_arr = np.array(neg_cids, dtype=np.int32)
 
@@ -740,7 +813,7 @@ def main() -> None:
     n_loo = len(multi_idxs)
     n_printed_va = len(neg_va_cids)
     meta = {
-        "version": "mixocr-v4.9-cursive-v1",
+        "version": "mixocr-v4.9-cursive-v2" if ext_total > 0 else "mixocr-v4.9-cursive-v1",
         "baseModel": "mixocr-v4.9",
         "baseGlyphSha256": base_glyph_sha,
         "trainedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -749,8 +822,10 @@ def main() -> None:
         "dataset": {
             "uniqueCharacters": K,
             "totalGlyphExamples": N,
+            "externalManuscriptExamples": ext_total,
             "augmentedViews": len(aug_cids_arr),
             "printedNegativeControls": len(neg_cids_arr),
+            "realWoodblockNegativeControls": real_woodblock_negs,
             "referencePlates": {k: len(v) for k, v in manifest["plates"].items()},
         },
         "benchmarks": {

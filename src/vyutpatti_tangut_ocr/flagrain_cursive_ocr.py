@@ -24,11 +24,15 @@ import json
 import os
 import sys
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
 import onnxruntime as ort
+
+
+def default_flagrain_home() -> Path:
+    return Path(os.environ.get("VYUTPATTI_FLAGRAIN_HOME") or (Path.home() / ".vyutpatti-flagrain"))
 
 
 def sha256_file(path: Path) -> str:
@@ -252,24 +256,43 @@ def main() -> None:
     ap.add_argument("--out", help="Output .json or .jsonl path")
     ap.add_argument("--direction", choices=("auto", "h", "v"), default="auto")
     ap.add_argument("--glyph", action="store_true", help="Single Tangut character recognition (returns top-K candidates)")
-    ap.add_argument("--top-k", type=int, default=24, help="Candidate count for --glyph mode")
+    ap.add_argument(
+        "--glyph-seq",
+        action="store_true",
+        help="Treat positional images as an ordered cursive line of glyph crops and apply Top-K bidirectional LM rescoring",
+    )
+    ap.add_argument("--top-k", type=int, default=24, help="Candidate count for --glyph / --glyph-seq mode")
+    ap.add_argument("--lm-alpha", type=float, default=0.42, help="LM weight for --glyph-seq bidirectional rescoring")
+    ap.add_argument("--no-rescore-lm", action="store_true", help="Disable LM rescoring in --glyph-seq mode")
     ap.add_argument("--cursive-mode", choices=("auto", "cursive", "off"), default="auto")
-    ap.add_argument("--model-dir", type=Path, required=True, help="FlagRain mixocr model directory")
-    ap.add_argument("--repo-dir", type=Path, required=True, help="FlagRain tangut-mixocr repo directory")
-    ap.add_argument("--cursive-dir", type=Path, required=True, help="Vyutpatti cursive-model directory")
+    ap.add_argument("--flagrain-home", type=Path, default=None, help="Base directory for FlagRain + Vyutpatti weights (default: ~/.vyutpatti-flagrain)")
+    ap.add_argument("--model-dir", type=Path, default=None, help="FlagRain mixocr model directory (default: <flagrain-home>/tangut-mixocr/weights/mixocr-v4.9)")
+    ap.add_argument("--repo-dir", type=Path, default=None, help="FlagRain tangut-mixocr repo directory (default: <flagrain-home>/tangut-mixocr)")
+    ap.add_argument("--cursive-dir", type=Path, default=None, help="Vyutpatti cursive-model directory (default: <flagrain-home>/cursive-model)")
     ap.add_argument("--threads", type=int, default=2)
     args = ap.parse_args()
 
-    sys.path.insert(0, str(args.repo_dir / "web"))
+    fg_home = args.flagrain_home or default_flagrain_home()
+    repo_dir = args.repo_dir or (fg_home / "tangut-mixocr")
+    model_dir = args.model_dir or (repo_dir / "weights" / "mixocr-v4.9")
+    cursive_dir = args.cursive_dir or (fg_home / "cursive-model")
+
+    if not (repo_dir / "web").exists() or not (model_dir / "rec.onnx").exists():
+        sys.exit(
+            f"Upstream FlagRain tangut-mixocr backbone not found under {repo_dir}.\n"
+            "Run `python3 -m vyutpatti_tangut_ocr.download_weights --with-upstream` first."
+        )
+
+    sys.path.insert(0, str(repo_dir / "web"))
     from app.engine import Engine  # noqa: E402
 
-    eng = Engine(model_dir=args.model_dir, threads=args.threads, use_lm=True, use_nnlm=True)
+    eng = Engine(model_dir=model_dir, threads=args.threads, use_lm=True, use_nnlm=True)
     cursive_active, cursive_meta = attach_cursive_adapter(
-        eng, args.model_dir, args.cursive_dir, args.threads, args.cursive_mode
+        eng, model_dir, cursive_dir, args.threads, args.cursive_mode
     )
 
     atlas_map: Dict[str, Dict] = {}
-    atlas_path = args.cursive_dir / "cursive_atlas.json"
+    atlas_path = cursive_dir / "cursive_atlas.json"
     if args.glyph and atlas_path.exists():
         atlas = json.loads(atlas_path.read_text(encoding="utf-8"))
         for entry in atlas.get("characters") or []:
@@ -278,38 +301,71 @@ def main() -> None:
     direction = {"auto": None, "v": True, "h": False}[args.direction]
     results = []
 
-    for p in args.images:
-        gray = imread_gray(p)
-        if args.glyph:
+    if args.glyph_seq and args.images:
+        from .cursive_lm_rescorer import CursiveLMRescorer
+
+        seq_cands = []
+        per_glyph = []
+        for p in args.images:
+            gray = imread_gray(p)
             ranked = eng.read_glyph(gray, count=args.top_k)
-            dom_scores = getattr(eng.extra.glyph, "last_domain_scores", [])
-            cursive_score = round(float(np.mean(dom_scores)), 4) if dom_scores else None
-            enriched = []
-            for ch, prob in ranked:
-                ref = atlas_map.get(ch)
-                item = {"char": ch, "codepoint": f"U+{ord(ch):04X}", "prob": prob}
-                if ref:
-                    item["cursiveAtlas"] = {
-                        "references": ref.get("references", ""),
-                        "meaning": ref.get("meaning", ""),
-                        "exampleCount": ref.get("exampleCount", 0),
-                    }
-                enriched.append(item)
-            results.append({
-                "image": p,
-                "text": ranked[0][0] if ranked else "",
-                "candidates": enriched,
-                "cursiveActive": cursive_active,
-                "cursiveMode": args.cursive_mode,
-                "cursiveDomainScore": cursive_score,
-                "cursiveVersion": cursive_meta.get("version") if cursive_meta else None,
-            })
-            print(" ".join(c for c, _ in ranked[:10]))
+            seq_cands.append([(ch, float(prob)) for ch, prob in ranked])
+            per_glyph.append({"image": p, "raw_top1": ranked[0][0] if ranked else "", "top5": ranked[:5]})
+
+        if args.no_rescore_lm:
+            res_seq = {
+                "text": "".join(g["raw_top1"] for g in per_glyph),
+                "raw_top1_text": "".join(g["raw_top1"] for g in per_glyph),
+                "changed_positions": [],
+            }
         else:
-            row = eng.line_result(gray, vertical=direction)
-            row["cursiveActive"] = cursive_active
-            results.append({"image": p, **row})
-            print(row["text"])
+            rescorer = CursiveLMRescorer(lm=eng.lm, neural=eng.neural, alpha=args.lm_alpha)
+            res_seq = rescorer.rescore(seq_cands, return_nbest=True)
+
+        results.append({
+            "mode": "glyph_seq",
+            "text": res_seq["text"],
+            "rawTop1Text": res_seq["raw_top1_text"],
+            "changedPositions": res_seq["changed_positions"],
+            "cursiveActive": cursive_active,
+            "cursiveMode": args.cursive_mode,
+            "cursiveVersion": cursive_meta.get("version") if cursive_meta else None,
+            "glyphs": per_glyph,
+        })
+        print(res_seq["text"])
+    else:
+        for p in args.images:
+            gray = imread_gray(p)
+            if args.glyph:
+                ranked = eng.read_glyph(gray, count=args.top_k)
+                dom_scores = getattr(eng.extra.glyph, "last_domain_scores", [])
+                cursive_score = round(float(np.mean(dom_scores)), 4) if dom_scores else None
+                enriched = []
+                for ch, prob in ranked:
+                    ref = atlas_map.get(ch)
+                    item = {"char": ch, "codepoint": f"U+{ord(ch):04X}", "prob": prob}
+                    if ref:
+                        item["cursiveAtlas"] = {
+                            "references": ref.get("references", ""),
+                            "meaning": ref.get("meaning", ""),
+                            "exampleCount": ref.get("exampleCount", 0),
+                        }
+                    enriched.append(item)
+                results.append({
+                    "image": p,
+                    "text": ranked[0][0] if ranked else "",
+                    "candidates": enriched,
+                    "cursiveActive": cursive_active,
+                    "cursiveMode": args.cursive_mode,
+                    "cursiveDomainScore": cursive_score,
+                    "cursiveVersion": cursive_meta.get("version") if cursive_meta else None,
+                })
+                print(" ".join(c for c, _ in ranked[:10]))
+            else:
+                row = eng.line_result(gray, vertical=direction)
+                row["cursiveActive"] = cursive_active
+                results.append({"image": p, **row})
+                print(row["text"])
 
     for p in args.page:
         res = eng.page(imread_gray(p), vertical=direction, auto_table=True)

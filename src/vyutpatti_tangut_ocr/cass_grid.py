@@ -40,10 +40,194 @@ def deskew_gray(gray: np.ndarray, max_angle: float = 3.0) -> np.ndarray:
     return cv2.warpAffine(gray, M, (W, H), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=255)
 
 
-def detect_tables_and_cells(gray: np.ndarray) -> Tuple[List[Dict], np.ndarray, np.ndarray]:
+def _infer_columns_from_ink_valleys(
+    gray: np.ndarray,
+    tx: int,
+    ty: int,
+    tw: int,
+    row_ys: List[Tuple[int, int]],
+    min_cols: int = 3,
+) -> List[int]:
+    """
+    Infer shared vertical column split positions across a group of aligned rows
+    that lack vertical border rules (e.g., three-line academic tables / 三線表
+    or whitespace-aligned interlinear layouts).
+
+    Returns sorted relative X-coordinates in [0, tw - 1] including 0 and tw - 1.
+    """
+    if not row_ys or tw < 60:
+        return [0, tw - 1]
+
+    # Build normalized ink presence projection summed across candidate multi-token rows
+    # Exclude very tall merged prose rows from voting
+    heights = [y1 - y0 for y0, y1 in row_ys]
+    med_h = float(np.median(heights)) if heights else 30.0
+    col_votes = np.zeros(tw, dtype=np.float32)
+    n_voters = 0
+
+    for y0, y1 in row_ys:
+        rh = y1 - y0
+        if rh > med_h * 2.2 or rh < 10:
+            continue
+        strip = gray[ty + y0:ty + y1, tx:tx + tw]
+        if strip.size == 0:
+            continue
+        bg = float(np.percentile(strip, 90))
+        if bg < 60:
+            bg = 255.0
+        ink = np.clip((bg - strip.astype(np.float32)) / max(bg, 1.0), 0.0, 1.0)
+        # Trim top/bottom 2px to avoid horizontal rule remnants
+        if rh > 8:
+            ink = ink[2:-2, :]
+        # Column ink density per X
+        x_prof = (ink > 0.22).mean(axis=0)
+        # Skip sparse or single-block prose rows (density > 0.85 across whole width)
+        active_frac = float((x_prof > 0.02).mean())
+        if active_frac < 0.06 or active_frac > 0.88:
+            continue
+        col_votes += (x_prof > 0.02).astype(np.float32)
+        n_voters += 1
+
+    if n_voters < 2:
+        return [0, tw - 1]
+
+    # A valley is an X-run where zero (or almost zero) voting rows have ink
+    is_gap = col_votes <= max(0.0, n_voters * 0.10)
+    min_gap_w = max(5, int(round(med_h * 0.22)))
+    splits: List[int] = [0]
+    x = 0
+    while x < tw:
+        if is_gap[x]:
+            end = x
+            while end < tw and is_gap[end]:
+                end += 1
+            gap_w = end - x
+            # Ignore outer margins
+            if x > 12 and end < tw - 12 and gap_w >= min_gap_w:
+                mid = (x + end) // 2
+                if mid - splits[-1] >= max(16, int(med_h * 0.55)):
+                    splits.append(mid)
+            x = end
+        else:
+            x += 1
+    if tw - 1 - splits[-1] >= 12:
+        splits.append(tw - 1)
+    else:
+        splits[-1] = tw - 1
+
+    if len(splits) - 1 < min_cols:
+        return [0, tw - 1]
+    return splits
+
+
+def detect_borderless_interlinear_tables(gray: np.ndarray) -> List[Dict]:
+    """
+    Fallback parser for borderless or three-line (三線表) interlinear Tangut tables
+    when no full Word-bordered grid is detected on the page.
+
+    Finds horizontal text bands via ink projection, groups stacked interlinear lines,
+    and splits multi-column rows via cross-row vertical projection valleys.
+    """
+    H, W = gray.shape
+    bg = float(np.percentile(gray, 90))
+    if bg < 60:
+        bg = 255.0
+    ink = np.clip((bg - gray.astype(np.float32)) / max(bg, 1.0), 0.0, 1.0)
+    bw = (ink > 0.22).astype(np.uint8)
+
+    # Suppress very long horizontal rules before finding text lines
+    h_rules = cv2.morphologyEx(bw * 255, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (max(50, W // 8), 1)))
+    bw_text = bw.copy()
+    bw_text[cv2.dilate(h_rules, np.ones((3, 3), np.uint8)) > 0] = 0
+
+    h_proj = bw_text.mean(axis=1)
+    lines: List[Tuple[int, int]] = []
+    in_line = False
+    start = 0
+    for y in range(H):
+        if h_proj[y] >= 0.005 and not in_line:
+            in_line = True
+            start = y
+        elif h_proj[y] < 0.005 and in_line:
+            in_line = False
+            if y - start >= 10:
+                lines.append((max(0, start - 2), min(H, y + 2)))
+    if in_line and H - start >= 10:
+        lines.append((max(0, start - 2), H))
+
+    if len(lines) < 3:
+        return []
+
+    # Group vertically proximate lines into candidate stanza/table blocks
+    line_hs = [y1 - y0 for y0, y1 in lines]
+    med_h = float(np.median(line_hs))
+    max_gap = max(18.0, med_h * 1.9)
+
+    groups: List[List[Tuple[int, int]]] = [[lines[0]]]
+    for ln in lines[1:]:
+        if ln[0] - groups[-1][-1][1] <= max_gap:
+            groups[-1].append(ln)
+        else:
+            groups.append([ln])
+
+    tables: List[Dict] = []
+    for grp in groups:
+        if len(grp) < 3:
+            continue
+        ty = grp[0][0]
+        ty1 = grp[-1][1]
+        sub_bw = bw_text[ty:ty1, :]
+        xs_active = np.where(sub_bw.sum(axis=0) > 0)[0]
+        if len(xs_active) < 40:
+            continue
+        tx = max(0, int(xs_active[0]) - 6)
+        tx1 = min(W, int(xs_active[-1]) + 7)
+        tw = tx1 - tx
+        if tw < W * 0.25:
+            continue
+
+        rel_ys = [(y0 - ty, y1 - ty) for y0, y1 in grp]
+        splits = _infer_columns_from_ink_valleys(gray, tx, ty, tw, rel_ys, min_cols=3)
+        if len(splits) - 1 < 3:
+            continue
+
+        rows = []
+        for (y0, y1) in grp:
+            # Check if this row looks like a single continuous merged prose line (free translation)
+            row_bw = bw_text[y0:y1, tx:tx1]
+            # Count how many inferred column boundaries cut straight through solid ink
+            cuts_ink = sum(
+                1 for sx in splits[1:-1]
+                if row_bw[:, max(0, sx - 2):min(tw, sx + 3)].mean() > 0.08
+            )
+            if cuts_ink >= max(2, int((len(splits) - 2) * 0.45)):
+                cells = [(tx, y0, tx1, y1)]
+            else:
+                cells = [
+                    (tx + splits[ci], y0, tx + splits[ci + 1], y1)
+                    for ci in range(len(splits) - 1)
+                    if splits[ci + 1] - splits[ci] >= 12
+                ]
+            if cells:
+                rows.append({"y0": y0, "y1": y1, "cells": cells})
+
+        if len(rows) >= 3:
+            tables.append({"bbox": (tx, ty, tx1, ty1), "rows": rows, "borderless": True})
+
+    tables.sort(key=lambda t: t["bbox"][1])
+    return tables
+
+
+def detect_tables_and_cells(
+    gray: np.ndarray,
+    *,
+    allow_borderless: bool = True,
+) -> Tuple[List[Dict], np.ndarray, np.ndarray]:
     """
     Detect all Word-style bordered tables and exact cell coordinates (including
     arbitrary merged cells such as colspan=2 glosses or full-width free translations).
+    Also supports three-line tables (horizontal rules without vertical gridlines)
+    and borderless whitespace-aligned interlinear tables when `allow_borderless=True`.
 
     Returns:
       tables: list of dicts {"bbox": (x0, y0, x1, y1), "rows": [{"y0", "y1", "cells": [(x0,y0,x1,y1), ...]}]}
@@ -148,9 +332,37 @@ def detect_tables_and_cells(gray: np.ndarray) -> Tuple[List[Dict], np.ndarray, n
             if cells:
                 rows.append({"y0": ty + y0, "y1": ty + y1, "cells": cells})
         if rows:
+            # Three-line table upgrade: if a horizontal-rule table has NO internal vertical lines
+            # (every row has only 1 cell), attempt valley-based column inference when allowed.
+            if allow_borderless and all(len(r["cells"]) == 1 for r in rows) and len(rows) >= 3:
+                rel_ys = [(r["y0"] - ty, r["y1"] - ty) for r in rows]
+                inferred = _infer_columns_from_ink_valleys(gray, tx, ty, tw, rel_ys, min_cols=3)
+                if len(inferred) - 1 >= 3:
+                    upgraded_rows = []
+                    for r in rows:
+                        ry0, ry1 = r["y0"], r["y1"]
+                        strip = gray[ry0:ry1, tx:tx + tw]
+                        bg = float(np.percentile(strip, 90)) if strip.size else 255.0
+                        ink_r = np.clip((max(bg, 60.0) - strip.astype(np.float32)) / max(bg, 60.0), 0.0, 1.0)
+                        cuts_ink = sum(
+                            1 for sx in inferred[1:-1]
+                            if (ink_r[:, max(0, sx - 2):min(tw, sx + 3)] > 0.22).mean() > 0.08
+                        )
+                        if cuts_ink >= max(2, int((len(inferred) - 2) * 0.45)):
+                            upgraded_rows.append(r)
+                        else:
+                            cells = [
+                                (tx + inferred[ci], ry0, tx + inferred[ci + 1], ry1)
+                                for ci in range(len(inferred) - 1)
+                                if inferred[ci + 1] - inferred[ci] >= 12
+                            ]
+                            upgraded_rows.append({"y0": ry0, "y1": ry1, "cells": cells or r["cells"]})
+                    rows = upgraded_rows
             tables.append({"bbox": (tx, ty, tx + tw, ty + th), "rows": rows})
 
     tables.sort(key=lambda t: t["bbox"][1])
+    if not tables and allow_borderless:
+        tables = detect_borderless_interlinear_tables(gray)
     return tables, h_dil, v_dil
 
 
@@ -222,14 +434,17 @@ def detect_lacuna_or_ellipsis(ink: np.ndarray) -> Optional[str]:
     y0, y1 = int(ys.min()), int(ys.max())
     x0, x1 = int(xs.min()), int(xs.max())
     h, w = y1 - y0 + 1, x1 - x0 + 1
-    if h < 6 or w < 6:
+    if h < 2 or w < 6:
         return None
 
-    # Ellipsis `……`: very short height, wide horizontal span, >= 3 small dots
-    if h <= max(8, ink.shape[0] * 0.24) and w >= h * 2.2:
+    # Ellipsis `……`: very short height (can be 3-8px tall at 200 DPI), wide horizontal span, >= 3 small dots
+    if h <= max(8, ink.shape[0] * 0.24) and w >= max(12, h * 2.2):
         n_cc, _, st, _ = cv2.connectedComponentsWithStats(bw[y0:y1 + 1, x0:x1 + 1], connectivity=8)
         if n_cc - 1 >= 3:
             return "……"
+
+    if h < 6:
+        return None
 
     # Hollow square `□`: inspect the primary ink region (ignore trailing punctuation like `□，`)
     n_cc, _, st, _ = cv2.connectedComponentsWithStats(bw, connectivity=8)
