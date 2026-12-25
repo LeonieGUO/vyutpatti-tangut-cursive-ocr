@@ -1,0 +1,17 @@
+{
+  "version": "vyutpatti-line-v3",
+  "architecture": "VyutpattiUnifiedSVTR-CTC",
+  "license": "MIT",
+  "gpu": "NVIDIA A100-SXM4-40GB",
+  "trainedAt": "2026-12-25T22:37:16Z",
+  "params": 20192091,
+  "vocabSize": 11867,
+  "imgHeight": 64,
+  "strideW": 4,
+  "topK": 16,
+  "onnxFile": "vyutpatti_line_v3_int8.onnx",
+  "onnxFp32SizeMB": 77.06,
+  "onnxInt8SizeMB": 19.49,
+  "bestValCER": 0.0487,
+  "elapsedSeconds": 1060.2
+}

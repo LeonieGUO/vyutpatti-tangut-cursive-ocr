@@ -194,3 +194,15 @@ class VyutpattiGlyphV3:
             "radicals": top_rads,
             "embedding": emb[0],
         }
+
+    def recognize_topk(
+        self,
+        gray_or_ink: np.ndarray,
+        *,
+        top_k: int = 24,
+        three_view: bool = False,
+        cursive_boost: float = 0.0,
+    ) -> List[Tuple[str, float]]:
+        """Fast Top-K Tangut character candidates from a single grayscale or ink crop."""
+        res = self.recognize(gray_or_ink, top_k=top_k, three_view=three_view, cursive_boost=cursive_boost)
+        return res["candidates"]

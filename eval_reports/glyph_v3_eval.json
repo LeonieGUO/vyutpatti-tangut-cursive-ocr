@@ -1,0 +1,32 @@
+{
+  "version": "vyutpatti-glyph-v3-open",
+  "architecture": "VyutpattiRadicalConvNeXt-ArcFace",
+  "license": "MIT",
+  "gpu": "NVIDIA L4",
+  "trainedAt": "2026-12-25T21:49:50Z",
+  "params": 19808974,
+  "numChars": 6176,
+  "numRadicals": 402,
+  "temperature": 1.0,
+  "onnxFile": "vyutpatti_glyph_v3_int8.onnx",
+  "onnxFp32SizeMB": 75.55,
+  "onnxInt8SizeMB": 28.26,
+  "benchmarks": {
+    "cleanPrintedUnseenSize": {
+      "samples": 4118,
+      "top1": 0.9922,
+      "top5": 0.9932
+    },
+    "heavyDegradedWoodblock": {
+      "samples": 2000,
+      "top1": 1.0,
+      "top5": 1.0
+    },
+    "unseenBabelStoneCursive": {
+      "samples": 71,
+      "top1": 0.4366,
+      "top5": 0.662
+    }
+  },
+  "elapsedSeconds": 3491.8
+}

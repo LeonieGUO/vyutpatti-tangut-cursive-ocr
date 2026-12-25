@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """
-Top-K Bidirectional Language Model Rescorer (`cursive_lm_rescorer.py`) for
+Top-K Language Model Rescorers (`cursive_lm_rescorer.py`) for
 Cursive & Handwritten Tangut Manuscripts.
 
-Bridges the gap between isolated cursive glyph Top-1 accuracy (e.g. 56.7% on
-unseen Khara-Khoto `Tang. 5116`) and Top-24 recall (85.7%) by rescoring ordered
-sequences of per-character Top-K visual candidates with FlagRain's public
-interpolated Kneser-Ney character 5-gram LM (`lm.npz`) and bidirectional neural
-Tangut LM (`nnlm.onnx`), followed by a bidirectional contextual polish pass.
+Provides:
+  - `CursiveLMRescorer`: Generic two-stage n-gram + neural contextual sequence decoder.
+  - `Vyutpatti4BCursiveRescorer`: Optional GPU causal LLM rescorer powered by
+    `Vyutpatti-Tangut-4B` (`pip install vyutpatti-tangut-ocr[llm]`).
 
-Runs purely on CPU via NumPy + ONNX Runtime (zero PyTorch dependency).
+For fast default CPU bidirectional rescoring and lacuna restoration, use
+`VyutpattiBiLMV3` (`vyutpatti_tangut_ocr.bilm_v3`).
 """
 from __future__ import annotations
 

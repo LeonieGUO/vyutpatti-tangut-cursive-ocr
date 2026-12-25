@@ -1,19 +1,19 @@
 #!/usr/bin/env python3
 """
-Vyutpatti-Tangut-OCR: CASS Four-Line / Three-Line Interlinear Table OCR Engine
+Vyutpatti-Tangut-OCR v3.0: Clean-Room CASS Four-Line / Three-Line Interlinear Table OCR Engine
 (社科院「四行對譯法」／陀羅尼「三行對譯表」專用結構化 OCR 與萊比錫／LaTeX 轉換工具).
 
-Pipeline:
-  1. Deskew + geometry-first morphological grid & merged-cell parsing (zero border bleed).
-  2. Trained row-role classification (`TANGUT`, `RECON_IPA`, `RHYME_NUM`, `GLOSS_ZH`,
+100% clean-room local CPU pipeline (zero third-party Tangut OCR dependencies):
+  1. Deskew + geometry-first morphological grid, three-line & borderless table parsing.
+  2. Row-role classification (`TANGUT`, `RECON_IPA`, `RHYME_NUM`, `GLOSS_ZH`,
      `SANSKRIT_IAST`, `FREE_TRANS`, `PROSE_BLOCK`).
-  3. Modality-specific local OCR:
-     - `TANGUT`    : punctuation/footnote/lacuna pre-segmentation + `glyph_embed.onnx`
-                     + confidence-gated printed-table residual adapter (Top-24).
-     - `RECON_IPA` : local Gong Hwang-cherng IPA visual classifier (Top-8).
-     - `RHYME_NUM` : local Sofronov rhyme-group visual classifier (Top-5).
-     - `GLOSS_ZH`  : local Leipzig grammatical tag classifier + FlagRain `han_glyph.onnx` / `rec.onnx`.
-     - `FREE_TRANS`: FlagRain horizontal Chinese recognizer (`rec.onnx`).
+  3. Modality-specific clean-room neural OCR:
+     - `TANGUT`       : punctuation/footnote/lacuna pre-segmentation + `Vyutpatti-Glyph-v3` (Top-24).
+     - `RECON_IPA`    : visual classifier fused with `Vyutpatti-Line-v3` (`script="ipa"`, Top-8).
+     - `RHYME_NUM`    : visual classifier fused with `Vyutpatti-Line-v3` (`script="rhyme"`, Top-5).
+     - `SANSKRIT_IAST`: `Vyutpatti-Line-v3` (`script="iast"`).
+     - `GLOSS_ZH`     : Leipzig tag classifier + `Vyutpatti-Line-v3` (`script="auto"`).
+     - `FREE_TRANS`   : `Vyutpatti-Line-v3` (`script="auto"`).
   4. Cross-row phonological-rhyme-gloss MAP joint decoding & bidirectional auto-repair.
   5. Export to Leipzig `gloss`, LaTeX (`expex` / `gb4e`), JSON, and Red/Yellow/Green Audit HTML.
 """
@@ -49,17 +49,33 @@ from .cass_phonology import (
     normalize_gong_phon,
     normalize_rhyme,
 )
-from .sequence_ocr import (
-    ScriptConstrainedSeqOCR,
-    fuse_candidate_lists,
-)
-from .train_cass_table_ocr import (
-    GLOSS_TAGS,
-    GlyphEmbedRunner,
-    get_flagrain_home,
-    parse_page_range,
-    softmax_logits,
-)
+from .engine_v3 import default_ocr_home
+from .glyph_v3 import VyutpattiGlyphV3, normalize_ink_96
+from .line_v3 import VyutpattiLineV3
+from .sequence_ocr import fuse_candidate_lists
+
+
+def parse_page_range(spec: str, total: int) -> List[int]:
+    if not spec:
+        return list(range(1, total + 1))
+    out: List[int] = []
+    for part in spec.split(","):
+        part = part.strip()
+        if "-" in part:
+            a, b = map(int, part.split("-"))
+            out.extend(range(max(1, a), min(total, b) + 1))
+        else:
+            p = int(part)
+            if 1 <= p <= total:
+                out.append(p)
+    return sorted(set(out))
+
+
+def softmax_logits(logits: np.ndarray, temp: float = 1.0) -> np.ndarray:
+    z = logits / max(float(temp), 1e-6)
+    z = z - z.max(axis=1, keepdims=True)
+    e = np.exp(z)
+    return e / (e.sum(axis=1, keepdims=True) + 1e-12)
 
 
 _LEIPZIG_STANDARD_TAGS = {
@@ -129,71 +145,46 @@ def _ink_to_png_b64(ink: np.ndarray) -> str:
 
 
 class CASSTableOCREngine:
-    """End-to-end local CPU engine for CASS interlinear Tangut academic tables."""
+    """End-to-end clean-room v3.0 local CPU engine for CASS interlinear Tangut academic tables."""
 
     def __init__(
         self,
-        flagrain_home: Optional[Path] = None,
+        ocr_home: Optional[Path] = None,
         table_model_dir: Optional[Path] = None,
         threads: int = 4,
-        enable_han_engine: bool = True,
+        enable_line_engine: bool = True,
     ) -> None:
-        self.fg_home = flagrain_home or get_flagrain_home()
-        self.model_dir = self.fg_home / "tangut-mixocr" / "weights" / "mixocr-v4.9"
-        self.cursive_dir = self.fg_home / "cursive-model"
-        self.table_dir = table_model_dir or (self.fg_home / "cass-table-model")
+        self.home = ocr_home or default_ocr_home()
+        self.glyph_dir = self.home / "glyph_v3"
+        self.line_dir = self.home / "line_v3"
+        self.table_dir = table_model_dir or (self.home / "table_v3")
 
-        embed_onnx = self.cursive_dir / "glyph_embed.onnx"
-        glyph_json = self.model_dir / "glyph.json"
-        adapter_npz = self.table_dir / "cass_table_adapter.npz"
+        clf_npz = self.table_dir / "cass_table_v3_classifiers.npz"
         phon_json = self.table_dir / "tangut_phonology.json"
 
-        for req in (embed_onnx, glyph_json, adapter_npz, phon_json):
+        for req in (self.glyph_dir / "vyutpatti_glyph_v3.json", clf_npz, phon_json):
             if not req.exists():
                 raise FileNotFoundError(
-                    f"Missing required model asset: {req}\n"
-                    "Run `python3 -m vyutpatti_tangut_ocr.download_weights` first."
+                    f"Missing required v3.0 model asset: {req}\n"
+                    "Run `vyutpatti-ocr-download` (`python3 -m vyutpatti_tangut_ocr.download_weights`) first."
                 )
 
-        self.glyph_runner = GlyphEmbedRunner(embed_onnx, glyph_json, threads=threads)
+        self.glyph = VyutpattiGlyphV3(self.glyph_dir, threads=threads)
         self.lexicon = TangutPhonologyLexicon.from_json(phon_json)
 
-        data = np.load(adapter_npz, allow_pickle=False)
+        data = np.load(clf_npz, allow_pickle=False)
         self.row_W = data["row_W"].astype(np.float32)
         self.row_classes = [str(x) for x in data["row_classes"].tolist()]
-        self.tangut_W_cls = data["tangut_W_cls"].astype(np.float32)
-        self.tangut_protos = data["tangut_protos"].astype(np.float32)
-        self.tangut_target_cids = data["tangut_target_cids"].astype(np.int32)
         self.rhyme_W = data["rhyme_W"].astype(np.float32)
         self.rhyme_classes = [str(x) for x in data["rhyme_classes"].tolist()]
         self.ipa_W = data["ipa_W"].astype(np.float32)
         self.ipa_classes = [str(x) for x in data["ipa_classes"].tolist()]
         self.tag_W = data["tag_W"].astype(np.float32)
         self.tag_classes = [str(x) for x in data["tag_classes"].tolist()]
-        hp = data["hyperparams"].astype(np.float32)
-        self.w_exp = float(hp[0])
-        self.alpha_lin = float(hp[1])
-        self.alpha_proto = float(hp[2])
-        self.proto_thresh = float(hp[3])
-        self.gate_ceil = float(hp[4])
-        self.gate_span = float(hp[5])
 
-        # Optional FlagRain Engine for Chinese single-char glosses (`han_glyph.onnx`),
-        # merged sentence lines (`rec.onnx`), and script-constrained IPA/Rhyme/IAST sequence OCR.
-        self.han_eng = None
-        self.seq_ocr: Optional[ScriptConstrainedSeqOCR] = None
-        repo_web = self.fg_home / "tangut-mixocr" / "web"
-        if enable_han_engine and repo_web.exists():
-            if str(repo_web) not in sys.path:
-                sys.path.insert(0, str(repo_web))
-            try:
-                from app.engine import Engine  # type: ignore
-
-                self.han_eng = Engine(model_dir=self.model_dir, threads=threads, use_lm=False, use_nnlm=False)
-                self.seq_ocr = ScriptConstrainedSeqOCR(self.han_eng)
-            except Exception:
-                self.han_eng = None
-                self.seq_ocr = None
+        self.line: Optional[VyutpattiLineV3] = None
+        if enable_line_engine and (self.line_dir / "vyutpatti_line_v3.json").exists():
+            self.line = VyutpattiLineV3(self.line_dir, threads=threads)
 
     def _row_glyph_conf(self, inks: List[np.ndarray]) -> Tuple[float, float]:
         sqs = []
@@ -201,18 +192,15 @@ class CASSTableOCREngine:
             if not is_empty_ink(ink):
                 seg = segment_tangut_cell(ink)
                 if seg["glyph_inks"]:
-                    sq = self.glyph_runner.square_ink(seg["glyph_inks"][0])
+                    sq = normalize_ink_96(seg["glyph_inks"][0])
                     if sq is not None:
                         sqs.append(sq)
                 if len(sqs) >= 3:
                     break
         if not sqs:
             return 0.0, 0.0
-        sc, _ = self.glyph_runner.infer_batch(sqs, w_exp=self.w_exp)
-        z = sc / self.glyph_runner.temperature
-        p = np.exp(z - z.max(1, keepdims=True))
-        p /= p.sum(1, keepdims=True)
-        return float(p.max(axis=1).mean()), float(p.max(axis=1).min())
+        probs, _, _ = self.glyph.infer_batch(sqs, three_view=False)
+        return float(probs.max(axis=1).mean()), float(probs.max(axis=1).min())
 
     def classify_row(self, inks: List[np.ndarray], row_h: int, table_w: int) -> Tuple[str, float]:
         gc = self._row_glyph_conf(inks) if len(inks) > 1 else (0.0, 0.0)
@@ -223,27 +211,7 @@ class CASSTableOCREngine:
         return self.row_classes[best], float(probs[best])
 
     def recognize_tangut_glyph_topk(self, glyph_ink: np.ndarray, top_k: int = 24) -> List[Tuple[str, float]]:
-        sq = self.glyph_runner.square_ink(glyph_ink)
-        if sq is None:
-            return []
-        sc, emb = self.glyph_runner.infer_batch([sq], w_exp=self.w_exp)
-        sc0 = sc[0]
-        z0 = sc0 / self.glyph_runner.temperature
-        p0 = np.exp(z0 - z0.max())
-        p0 /= p0.sum()
-        maxp0 = float(p0.max())
-        gate = float(np.clip((self.gate_ceil - maxp0) / self.gate_span, 0.0, 1.0))
-        fused = sc0.copy()
-        if gate > 1e-4:
-            lin = np.append(emb[0], 1.0) @ self.tangut_W_cls
-            proto = emb[0] @ self.tangut_protos.T
-            delta = self.alpha_lin * np.maximum(lin, 0.0) + self.alpha_proto * np.maximum(proto - self.proto_thresh, 0.0)
-            fused[self.tangut_target_cids] += gate * delta
-        zf = fused / self.glyph_runner.temperature
-        pf = np.exp(zf - zf.max())
-        pf /= pf.sum()
-        idxs = np.argsort(-pf)[:top_k]
-        return [(self.glyph_runner.chars[int(j)], float(pf[int(j)])) for j in idxs]
+        return self.glyph.recognize_topk(glyph_ink, top_k=top_k, three_view=False)
 
     def recognize_ipa_topk(self, ink: np.ndarray, top_k: int = 8) -> List[Tuple[str, float]]:
         if is_empty_ink(ink):
@@ -253,13 +221,13 @@ class CASSTableOCREngine:
         pr = softmax_logits(lg[None, :], temp=0.12)[0]
         idxs = np.argsort(-pr)[:top_k]
         local_cands = [(self.ipa_classes[int(j)], float(pr[int(j)])) for j in idxs]
-        if self.seq_ocr is not None:
-            seq_cands = self.seq_ocr.recognize_ipa_topk(ink, top_k=top_k)
+        if self.line is not None:
+            seq_cands = self.line.recognize_topk(ink, script="ipa", top_k=top_k)
             return fuse_candidate_lists(
                 local_cands,
                 seq_cands,
-                local_weight=0.52,
-                seq_weight=0.48,
+                local_weight=0.45,
+                seq_weight=0.55,
                 top_k=top_k,
                 norm_fn=normalize_gong_phon,
             )
@@ -273,13 +241,13 @@ class CASSTableOCREngine:
         pr = softmax_logits(lg[None, :], temp=0.12)[0]
         idxs = np.argsort(-pr)[:top_k]
         local_cands = [(self.rhyme_classes[int(j)], float(pr[int(j)])) for j in idxs]
-        if self.seq_ocr is not None:
-            seq_cands = self.seq_ocr.recognize_rhyme_topk(ink, top_k=top_k)
+        if self.line is not None:
+            seq_cands = self.line.recognize_topk(ink, script="rhyme", top_k=top_k)
             return fuse_candidate_lists(
                 local_cands,
                 seq_cands,
-                local_weight=0.45,
-                seq_weight=0.55,
+                local_weight=0.42,
+                seq_weight=0.58,
                 top_k=top_k,
                 norm_fn=normalize_rhyme,
             )
@@ -289,8 +257,8 @@ class CASSTableOCREngine:
         """Recognize a Sanskrit IAST transliteration cell using script-constrained CTC beam search."""
         if is_empty_ink(ink):
             return ""
-        if self.seq_ocr is not None:
-            cands = self.seq_ocr.recognize_iast_topk(ink, top_k=3)
+        if self.line is not None:
+            cands = self.line.recognize_topk(ink, script="iast", top_k=3)
             if cands:
                 return cands[0][0]
         return self.recognize_horizontal_line(ink)
@@ -305,49 +273,14 @@ class CASSTableOCREngine:
         lbl = self.tag_classes[best]
         if lbl != "HAN_GLOSS" and float(pr[best]) >= 0.45:
             return lbl
-        # Route Chinese gloss cell to FlagRain horizontal rec / han_glyph,
-        # checking horizontal rec FIRST for Leipzig uppercase tags (e.g., P1, P2, TOP, LOC, NEG, PL, INS, NOM, DEF, COM, MV, LNK)
-        # so cross-font ASCII tags are never misread by `han_glyph.onnx` as a Chinese character.
-        if self.han_eng is None:
+        if self.line is None:
             return ""
-        ys, xs = np.nonzero(ink > 0.25)
-        if len(ys) < 6:
-            return ""
-        crop_ink = ink[ys.min():ys.max() + 1, xs.min():xs.max() + 1]
-        ch, cw = crop_ink.shape
-
-        # Try tight horizontal `rec.onnx` first to catch cross-font Leipzig tags & multi-char glosses cleanly
-        pad_y = max(4, int(round(ch * 0.25)))
-        pad_x = max(6, int(round(ch * 0.30)))
-        padded = np.pad(crop_ink, ((pad_y, pad_y), (pad_x, pad_x)), constant_values=0.0)
-        gray_tight = np.clip(255.0 * (1.0 - padded), 0, 255).astype(np.uint8)
-        rec_res = self.han_eng.line_result(gray_tight, vertical=False)
-        rec_txt = (rec_res.get("text") or "").strip()
-
-        # If `rec.onnx` recognizes a clean ASCII/Leipzig tag (including unambiguous 1-char OCR confusions)
-        norm_rec = normalize_leipzig_gloss_text(rec_txt)
-        if norm_rec and norm_rec in _LEIPZIG_STANDARD_TAGS:
-            return norm_rec
-
-        # Single square Chinese character -> prefer `han_glyph.onnx` when rec didn't find multi-char/tag
-        if (
-            self.han_eng.extra
-            and self.han_eng.extra.han_glyph is not None
-            and cw <= ch * 1.45
-            and (len(norm_rec) <= 1 or all(0x4E00 <= ord(c) <= 0x9FFF for c in norm_rec))
-        ):
-            p = self.han_eng.extra.han_glyph.predict(crop_ink)
-            if p is not None:
-                top = self.han_eng.extra.han_glyph.rank(p, 1)
-                if top and float(top[0][1]) >= 0.45:
-                    return self.han_eng.charset[top[0][0]]
-        return norm_rec
+        rec_txt = self.line.recognize_line(ink, script="auto").strip()
+        return normalize_leipzig_gloss_text(rec_txt)
 
     def recognize_horizontal_line(self, ink: np.ndarray) -> str:
-        if self.han_eng is None or is_empty_ink(ink):
+        if self.line is None or is_empty_ink(ink):
             return ""
-        gray_u8 = np.clip(255.0 * (1.0 - ink), 0, 255).astype(np.uint8)
-        # Split multi-line merged prose into horizontal lines if tall
         hproj = (ink > 0.25).mean(axis=1)
         H = ink.shape[0]
         if H > 55:
@@ -367,13 +300,11 @@ class CASSTableOCREngine:
             if len(bands) >= 2:
                 parts = []
                 for y0, y1 in bands:
-                    r = self.han_eng.line_result(gray_u8[y0:y1, :], vertical=False)
-                    t = (r.get("text") or "").strip()
+                    t = self.line.recognize_line(ink[y0:y1, :], script="auto").strip()
                     if t:
                         parts.append(t)
                 return "".join(parts)
-        res = self.han_eng.line_result(gray_u8, vertical=False)
-        return (res.get("text") or "").strip()
+        return self.line.recognize_line(ink, script="auto").strip()
 
     def process_page(
         self,
@@ -799,7 +730,7 @@ def export_leipzig_gloss(pages_results: List[Dict]) -> str:
 
 def export_latex_expex(pages_results: List[Dict]) -> str:
     blocks = [
-        "% Generated by Vyutpatti-Tangut-OCR (cass-table-v1) — requires \\usepackage{expex}",
+        "% Generated by Vyutpatti-Tangut-OCR v3.0 — requires \\usepackage{expex}",
     ]
     for page in pages_results:
         for tab in page["tables"]:
@@ -831,7 +762,7 @@ def export_latex_expex(pages_results: List[Dict]) -> str:
 
 def export_latex_gb4e(pages_results: List[Dict]) -> str:
     blocks = [
-        "% Generated by Vyutpatti-Tangut-OCR (cass-table-v1) — requires \\usepackage{gb4e}",
+        "% Generated by Vyutpatti-Tangut-OCR v3.0 — requires \\usepackage{gb4e}",
     ]
     for page in pages_results:
         for tab in page["tables"]:
@@ -932,11 +863,12 @@ def main() -> None:
     ap.add_argument("--no-deskew", action="store_true")
     ap.add_argument("--no-borderless", action="store_true", help="Disable borderless / three-line table fallback")
     ap.add_argument("--no-stitch", action="store_true", help="Disable cross-page stanza stitching")
-    ap.add_argument("--no-han", action="store_true", help="Disable FlagRain Chinese gloss/translation & neural sequence engine")
+    ap.add_argument("--no-line", action="store_true", help="Disable Vyutpatti-Line-v3 Chinese/IPA/IAST neural sequence recognizer")
+    ap.add_argument("--ocr-home", type=Path, default=None, help="v3.0 model directory (default: ~/.vyutpatti-ocr)")
     ap.add_argument("--threads", type=int, default=4)
     args = ap.parse_args()
 
-    eng = CASSTableOCREngine(threads=args.threads, enable_han_engine=not args.no_han)
+    eng = CASSTableOCREngine(ocr_home=args.ocr_home, threads=args.threads, enable_line_engine=not args.no_line)
     include_crops = bool(args.audit_html)
     allow_borderless = not args.no_borderless
     results = []

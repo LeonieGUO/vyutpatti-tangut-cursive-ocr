@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Automated unit & regression tests for Vyutpatti-Tangut-OCR v2.1."""
+"""Automated unit & regression tests for Vyutpatti-Tangut-OCR v3.0."""
 from __future__ import annotations
 
 import importlib
@@ -377,13 +377,15 @@ class TestSequenceOCRAndRescorer(unittest.TestCase):
                 Vyutpatti4BCursiveRescorer("dummy")
             self.assertIn("[llm]", str(ctx.exception))
 
-    def test_legacy_shims_import_cleanly(self):
-        m1 = importlib.import_module("tangut_cursive_ocr.flagrain_cursive_ocr")
-        m2 = importlib.import_module("tangut_cursive_ocr.train_tangut_cursive_ocr")
-        m3 = importlib.import_module("tangut_cursive_ocr.download_weights")
-        self.assertTrue(callable(m1.main))
-        self.assertTrue(callable(m2.main))
-        self.assertTrue(callable(m3.main))
+    def test_v3_public_api_and_entrypoints(self):
+        pkg = importlib.import_module("vyutpatti_tangut_ocr")
+        self.assertEqual(pkg.__version__, "3.0.0")
+        m_eng = importlib.import_module("vyutpatti_tangut_ocr.engine_v3")
+        m_tab = importlib.import_module("vyutpatti_tangut_ocr.cass_table_ocr")
+        m_dl = importlib.import_module("vyutpatti_tangut_ocr.download_weights")
+        self.assertTrue(callable(m_eng.main))
+        self.assertTrue(callable(m_tab.main))
+        self.assertTrue(callable(m_dl.main))
 
 
 if __name__ == "__main__":
