@@ -17,14 +17,52 @@ import numpy as np
 import onnxruntime as ort
 
 
+def extract_clean_glyph_ink(gray: np.ndarray) -> np.ndarray:
+    """
+    Adaptive local-illumination ink extractor for both clean modern prints AND
+    yellowed/aged Khara-Khoto woodblock & brush manuscripts (strips thin side
+    column border fragments cleanly).
+    """
+    g = gray.astype(np.float32)
+    h, w = g.shape
+    p90 = float(np.percentile(g, 90))
+
+    # Crisp modern white-paper print -> fast global normalization
+    if p90 >= 215.0 and float(np.percentile(g, 50)) >= 200.0:
+        ink = np.clip((p90 - g) / max(p90, 1.0), 0.0, 1.0)
+        ink[ink < 0.14] = 0.0
+        return ink.astype(np.float32)
+
+    # Aged / darkened / unevenly lit manuscript paper -> smooth local background subtraction + Otsu floor
+    sig = max(8.0, min(h, w) * 0.22)
+    bg = cv2.GaussianBlur(g, (0, 0), sig)
+    diff = np.clip(bg - g, 0.0, 255.0)
+    d_max = float(diff.max())
+    if d_max < 8.0:
+        return np.zeros((h, w), dtype=np.float32)
+
+    d_u8 = np.clip(diff * (255.0 / d_max), 0, 255).astype(np.uint8)
+    thr, _ = cv2.threshold(d_u8, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    thr_f = max(float(thr) / 255.0 * d_max * 0.65, 14.0)
+    fg = diff[diff > thr_f]
+    hi = float(np.percentile(fg, 95)) if len(fg) >= 8 else max(d_max, thr_f + 20.0)
+    ink = np.clip((diff - thr_f * 0.45) / max(hi - thr_f * 0.45, 18.0), 0.0, 1.0)
+    ink[diff < thr_f * 0.60] = 0.0
+
+    # Strip thin vertical column borders hugging the extreme left/right edges
+    bw = (ink > 0.22).astype(np.uint8)
+    n_cc, lbl, st, _ = cv2.connectedComponentsWithStats(bw, connectivity=8)
+    for cid in range(1, n_cc):
+        x, y, cw, ch, _ = st[cid]
+        if (x <= 1 or x + cw >= w - 1) and ch > h * 0.55 and cw < w * 0.14:
+            ink[lbl == cid] = 0.0
+    return ink.astype(np.float32)
+
+
 def normalize_ink_96(gray_or_ink: np.ndarray, long_side: int = 66) -> Optional[np.ndarray]:
     """Convert raw grayscale uint8 image or float32 ink [0, 1] into centered 96x96 float32 ink."""
     if gray_or_ink.dtype == np.uint8:
-        bg = float(np.percentile(gray_or_ink, 90))
-        if bg < 60.0:
-            bg = 255.0
-        ink = np.clip((bg - gray_or_ink.astype(np.float32)) / max(bg, 1.0), 0.0, 1.0)
-        ink[ink < 0.14] = 0.0
+        ink = extract_clean_glyph_ink(gray_or_ink)
     else:
         ink = np.clip(gray_or_ink.astype(np.float32), 0.0, 1.0)
 
