@@ -263,6 +263,11 @@ def main() -> None:
     )
     ap.add_argument("--top-k", type=int, default=24, help="Candidate count for --glyph / --glyph-seq mode")
     ap.add_argument("--lm-alpha", type=float, default=0.42, help="LM weight for --glyph-seq bidirectional rescoring")
+    ap.add_argument(
+        "--llm-rescore",
+        default=None,
+        help="Optional Hugging Face model ID or local checkpoint dir (e.g. XiajieGuo/vyutpatti-tangut-4b-base) for GPU causal LLM beam rescoring in --glyph-seq mode",
+    )
     ap.add_argument("--no-rescore-lm", action="store_true", help="Disable LM rescoring in --glyph-seq mode")
     ap.add_argument("--cursive-mode", choices=("auto", "cursive", "off"), default="auto")
     ap.add_argument("--flagrain-home", type=Path, default=None, help="Base directory for FlagRain + Vyutpatti weights (default: ~/.vyutpatti-flagrain)")
@@ -302,7 +307,7 @@ def main() -> None:
     results = []
 
     if args.glyph_seq and args.images:
-        from .cursive_lm_rescorer import CursiveLMRescorer
+        from .cursive_lm_rescorer import CursiveLMRescorer, Vyutpatti4BCursiveRescorer
 
         seq_cands = []
         per_glyph = []
@@ -318,6 +323,9 @@ def main() -> None:
                 "raw_top1_text": "".join(g["raw_top1"] for g in per_glyph),
                 "changed_positions": [],
             }
+        elif args.llm_rescore:
+            rescorer = Vyutpatti4BCursiveRescorer(args.llm_rescore, alpha=args.lm_alpha)
+            res_seq = rescorer.rescore(seq_cands, return_nbest=True)
         else:
             rescorer = CursiveLMRescorer(lm=eng.lm, neural=eng.neural, alpha=args.lm_alpha)
             res_seq = rescorer.rescore(seq_cands, return_nbest=True)

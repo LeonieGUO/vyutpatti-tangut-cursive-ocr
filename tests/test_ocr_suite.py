@@ -37,9 +37,10 @@ from vyutpatti_tangut_ocr.cass_table_ocr import (
     export_latex_expex,
     export_latex_gb4e,
     export_leipzig_gloss,
+    normalize_leipzig_gloss_text,
     stitch_cross_page_stanzas,
 )
-from vyutpatti_tangut_ocr.cursive_lm_rescorer import CursiveLMRescorer
+from vyutpatti_tangut_ocr.cursive_lm_rescorer import CursiveLMRescorer, Vyutpatti4BCursiveRescorer
 from vyutpatti_tangut_ocr.sequence_ocr import (
     clean_ipa_seq,
     clean_rhyme_seq,
@@ -104,6 +105,21 @@ class TestCASSGrid(unittest.TestCase):
         self.assertEqual(len(tabs_3l), 1)
         self.assertEqual(len(tabs_3l[0]["rows"]), 4)
         self.assertGreaterEqual(len(tabs_3l[0]["rows"][0]["cells"]), 4)
+
+    def test_borderless_intro_prose_does_not_hijack_stanza(self):
+        img = np.full((300, 520), 255, dtype=np.uint8)
+        # Line 0: continuous prose intro line (few wide clusters) directly above stanza
+        cv2.rectangle(img, (30, 30), (240, 54), 0, -1)
+        cv2.rectangle(img, (270, 30), (470, 54), 0, -1)
+        # Lines 1, 2, 3: true 3-line borderless stanza with 6 aligned columns
+        col_xs = [35, 115, 195, 275, 355, 435]
+        for ry in (70, 110, 150):
+            for cx in col_xs:
+                cv2.rectangle(img, (cx, ry), (cx + 44, ry + 24), 0, -1)
+        tabs = detect_borderless_interlinear_tables(img)
+        self.assertEqual(len(tabs), 1)
+        self.assertEqual(len(tabs[0]["rows"]), 3)
+        self.assertGreaterEqual(len(tabs[0]["rows"][0]["cells"]), 6)
 
     def test_lacuna_and_ellipsis_detection(self):
         ink_sq = np.zeros((48, 48), dtype=np.float32)
@@ -342,6 +358,24 @@ class TestSequenceOCRAndRescorer(unittest.TestCase):
         res = rescorer.rescore([[("X", 0.52), ("A", 0.48)], [("B", 0.95), ("Y", 0.05)]])
         self.assertEqual(res["text"], "AB")
         self.assertEqual(res["changed_positions"], [0])
+
+    def test_leipzig_gloss_tag_normalization(self):
+        self.assertEqual(normalize_leipzig_gloss_text("NEC"), "NEG")
+        self.assertEqual(normalize_leipzig_gloss_text("IN8"), "INS")
+        self.assertEqual(normalize_leipzig_gloss_text("OP"), "TOP")
+        self.assertEqual(normalize_leipzig_gloss_text("虽一LNK"), "虽-LNK")
+        self.assertEqual(normalize_leipzig_gloss_text("能-AMV"), "能-MV")
+        self.assertEqual(normalize_leipzig_gloss_text("谋议"), "谋议")
+
+    def test_4b_rescorer_lazy_import_guard(self):
+        self.assertTrue(callable(Vyutpatti4BCursiveRescorer))
+        # On CPU-only venv without torch, instantiating should raise clean ImportError mentioning [llm]
+        try:
+            import torch  # noqa: F401
+        except ImportError:
+            with self.assertRaises(ImportError) as ctx:
+                Vyutpatti4BCursiveRescorer("dummy")
+            self.assertIn("[llm]", str(ctx.exception))
 
     def test_legacy_shims_import_cleanly(self):
         m1 = importlib.import_module("tangut_cursive_ocr.flagrain_cursive_ocr")

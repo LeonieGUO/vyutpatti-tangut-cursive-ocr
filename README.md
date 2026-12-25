@@ -114,6 +114,8 @@ python3 -m vyutpatti_tangut_ocr.flagrain_cursive_ocr --cursive-mode auto page.pn
 python3 -m vyutpatti_tangut_ocr.flagrain_cursive_ocr --cursive-mode cursive scroll.png
 # Ordered sequence of cursive glyph crops with Top-K bidirectional LM rescoring:
 python3 -m vyutpatti_tangut_ocr.flagrain_cursive_ocr --glyph-seq --cursive-mode cursive g1.png g2.png g3.png
+# Optional GPU rescoring with Vyutpatti-Tangut-4B (`pip install -e '.[llm]'`):
+python3 -m vyutpatti_tangut_ocr.flagrain_cursive_ocr --glyph-seq --llm-rescore XiajieGuo/vyutpatti-tangut-4b-base g1.png g2.png g3.png
 
 # 3. CASS Four-Line / Three-Line / Borderless Interlinear Table OCR -> Leipzig gloss, LaTeX expex/gb4e, or QA Audit HTML
 python3 -m vyutpatti_tangut_ocr.cass_table_ocr page.jpg --format gloss

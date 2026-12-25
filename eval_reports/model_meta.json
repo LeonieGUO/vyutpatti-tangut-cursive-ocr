@@ -12,8 +12,8 @@
   "dataset": {
     "uniqueCharacters": 505,
     "babelstoneGlyphExamples": 210,
-    "lingzhaoAlignedTotalGlyphs": 2986,
-    "lingzhaoBalancedTrainGlyphs": 2643,
+    "kharaKhotoAlignedTotalGlyphs": 2986,
+    "kharaKhotoBalancedTrainGlyphs": 2643,
     "augmentedViews": 12672,
     "printedNegativeControls": 1965,
     "prototypeCount": 3693

@@ -228,3 +228,166 @@ class CursiveLMRescorer:
             "changed_positions": changed,
             "nbest": scored[:10] if return_nbest else [],
         }
+
+
+class Vyutpatti4BCursiveRescorer:
+    """
+    Optional GPU Causal LLM Beam Rescorer backed by `Vyutpatti-Tangut-4B`
+    (`XiajieGuo/vyutpatti-tangut-4b-base`, `XiajieGuo/vyutpatti-tangut-4b-sft`, etc.).
+
+    Uses lazy `torch` and `transformers` imports so CPU-only installs never require
+    PyTorch. Because `Vyutpatti-Tangut-4B` encodes every Unicode Tangut character as
+    one atomic token (+6,176 native vocabulary), exact KV-cached beam search over
+    ordered Top-K cursive glyph candidates runs in one batched forward step per glyph.
+    """
+
+    def __init__(
+        self,
+        model_id_or_path: str = "XiajieGuo/vyutpatti-tangut-4b-base",
+        *,
+        alpha: float = 0.55,
+        gamma: float = 0.25,
+        beam_size: int = 16,
+        k_expand: int = 12,
+        device: Optional[str] = None,
+    ) -> None:
+        try:
+            import torch
+            import torch.nn.functional as F
+            from transformers import AutoModelForCausalLM, AutoTokenizer
+        except ImportError as exc:
+            raise ImportError(
+                "Vyutpatti4BCursiveRescorer requires optional GPU/LLM dependencies.\n"
+                "Install with: `pip install 'vyutpatti-tangut-ocr[llm]'` (torch, transformers, accelerate)."
+            ) from exc
+
+        self._torch = torch
+        self._F = F
+        self.alpha = float(alpha)
+        self.gamma = float(gamma)
+        self.beam_size = int(beam_size)
+        self.k_expand = int(k_expand)
+        self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+        dtype = torch.bfloat16 if (self.device.startswith("cuda") and torch.cuda.is_bf16_supported()) else torch.float32
+
+        self.tokenizer = AutoTokenizer.from_pretrained(model_id_or_path, trust_remote_code=True)
+        self.model = AutoModelForCausalLM.from_pretrained(
+            model_id_or_path,
+            torch_dtype=dtype,
+            device_map=self.device if self.device.startswith("cuda") else None,
+            trust_remote_code=True,
+        )
+        if not self.device.startswith("cuda"):
+            self.model.to(self.device)
+        self.model.eval()
+
+        self.bos_id = self.tokenizer.bos_token_id if self.tokenizer.bos_token_id is not None else self.tokenizer.eos_token_id
+        self._char_cache: Dict[str, Optional[int]] = {}
+        with torch.inference_mode():
+            bos_out = self.model(input_ids=torch.tensor([[self.bos_id]], dtype=torch.long, device=self.device))
+            self._unigram_lp = F.log_softmax(bos_out.logits[0, -1, :].float(), dim=-1)
+
+    def _char_tid(self, ch: str) -> Optional[int]:
+        if ch not in self._char_cache:
+            ids = self.tokenizer.encode(ch, add_special_tokens=False)
+            self._char_cache[ch] = ids[0] if len(ids) == 1 else None
+        return self._char_cache[ch]
+
+    @staticmethod
+    def _gather_pkv(cache, indices):
+        if hasattr(cache, "batch_select_indices"):
+            cache.batch_select_indices(indices)
+            return cache
+        if hasattr(cache, "key_cache"):
+            for li in range(len(cache.key_cache)):
+                cache.key_cache[li] = cache.key_cache[li].index_select(0, indices)
+                cache.value_cache[li] = cache.value_cache[li].index_select(0, indices)
+            return cache
+        return tuple((k.index_select(0, indices), v.index_select(0, indices)) for k, v in cache)
+
+    def rescore(
+        self,
+        seq_cands: List[List[Tuple[str, float]]],
+        *,
+        return_nbest: bool = False,
+    ) -> Dict:
+        torch = self._torch
+        F = self._F
+        n = len(seq_cands)
+        if n == 0:
+            return {"text": "", "raw_top1_text": "", "changed_positions": [], "nbest": []}
+        raw_chars = [c[0][0] if c else "" for c in seq_cands]
+        raw_text = "".join(raw_chars)
+        if n == 1:
+            return {"text": raw_text, "raw_top1_text": raw_text, "changed_positions": [], "nbest": [(raw_text, 0.0)] if return_nbest else []}
+
+        with torch.inference_mode():
+            inp0 = torch.tensor([[self.bos_id]], dtype=torch.long, device=self.device)
+            out0 = self.model(input_ids=inp0, use_cache=True)
+            lp0 = F.log_softmax(out0.logits[0, -1, :].float(), dim=-1)
+            pkv = out0.past_key_values
+
+            init_items = []
+            for ch, p_v in seq_cands[0][: self.k_expand]:
+                tid = self._char_tid(ch)
+                if tid is None:
+                    continue
+                v_lp = math.log(max(float(p_v), 1e-6))
+                lm_lp = float(lp0[tid].item()) - self.gamma * float(self._unigram_lp[tid].item())
+                init_items.append((v_lp + self.alpha * lm_lp, [ch], [tid]))
+            if not init_items:
+                return {"text": raw_text, "raw_top1_text": raw_text, "changed_positions": [], "nbest": []}
+
+            init_items.sort(key=lambda x: -x[0])
+            beams = init_items[: self.beam_size]
+            pkv = self._gather_pkv(pkv, torch.zeros(len(beams), dtype=torch.long, device=self.device))
+
+            for pos in range(1, n):
+                last_tids = torch.tensor([[b[2][-1]] for b in beams], dtype=torch.long, device=self.device)
+                out = self.model(input_ids=last_tids, past_key_values=pkv, use_cache=True)
+                lps = F.log_softmax(out.logits[:, -1, :].float(), dim=-1)
+                pkv = out.past_key_values
+
+                valid_cands = []
+                for ch, pv in seq_cands[pos][: self.k_expand]:
+                    tid = self._char_tid(ch)
+                    if tid is not None:
+                        valid_cands.append((ch, math.log(max(float(pv), 1e-6)), tid))
+                if not valid_cands:
+                    fb = seq_cands[pos][0][0] if seq_cands[pos] else ""
+                    beams = [(sc, chs + [fb], tids + [self.bos_id]) for sc, chs, tids in beams]
+                    continue
+
+                cand_tids = torch.tensor([t for _, _, t in valid_cands], dtype=torch.long, device=self.device)
+                cand_vlp = torch.tensor([v for _, v, _ in valid_cands], dtype=torch.float32, device=self.device)
+                cand_uni = self._unigram_lp[cand_tids]
+                lm_mat = lps[:, cand_tids] - self.gamma * cand_uni.unsqueeze(0)
+                base_sc = torch.tensor([b[0] for b in beams], dtype=torch.float32, device=self.device).unsqueeze(1)
+                tot_mat = base_sc + cand_vlp.unsqueeze(0) + self.alpha * lm_mat
+
+                flat = tot_mat.reshape(-1)
+                k_keep = min(self.beam_size, flat.numel())
+                top_vals, top_idxs = torch.topk(flat, k_keep)
+                n_c = len(valid_cands)
+
+                new_beams = []
+                parent_idxs = []
+                for val, fidx in zip(top_vals.tolist(), top_idxs.tolist()):
+                    bi = fidx // n_c
+                    ci = fidx % n_c
+                    ch, _, tid = valid_cands[ci]
+                    _, prev_chs, prev_tids = beams[bi]
+                    new_beams.append((val, prev_chs + [ch], prev_tids + [tid]))
+                    parent_idxs.append(bi)
+                beams = new_beams
+                if pos < n - 1:
+                    pkv = self._gather_pkv(pkv, torch.tensor(parent_idxs, dtype=torch.long, device=self.device))
+
+        best_seq = "".join(beams[0][1])
+        changed = [i for i in range(n) if i < len(best_seq) and best_seq[i] != raw_chars[i]]
+        return {
+            "text": best_seq,
+            "raw_top1_text": raw_text,
+            "changed_positions": changed,
+            "nbest": [("".join(b[1]), round(float(b[0]), 4)) for b in beams[:10]] if return_nbest else [],
+        }
