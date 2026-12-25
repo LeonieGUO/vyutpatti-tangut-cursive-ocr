@@ -245,7 +245,7 @@ class Vyutpatti4BCursiveRescorer:
         self,
         model_id_or_path: str = "XiajieGuo/vyutpatti-tangut-4b-base",
         *,
-        alpha: float = 0.55,
+        alpha: float = 0.15,
         gamma: float = 0.25,
         beam_size: int = 16,
         k_expand: int = 12,

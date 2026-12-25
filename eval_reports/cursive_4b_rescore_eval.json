@@ -1,0 +1,220 @@
+{
+  "version": "cursive-4b-rescore-v1",
+  "gpu": "NVIDIA L4",
+  "evaluatedAt": "2026-12-25T19:57:04Z",
+  "models": {
+    "vyutpatti-tangut-4b-base": {
+      "strictlyBlindToWitnesses": true,
+      "witnesses": {
+        "Tang. 5116": {
+          "baseline_mixocr_v4.9": {
+            "samples": 848,
+            "rawTop1": 0.3349,
+            "bestRescoredTop1": 0.3856,
+            "bestGainPts": 5.07,
+            "bestConfig": "a0.35_g0.25",
+            "sweep": {
+              "a0.35_g0.25": {
+                "top1": 0.3856,
+                "gainPts": 5.07,
+                "seconds": 44.9
+              },
+              "a0.55_g0.25": {
+                "top1": 0.3856,
+                "gainPts": 5.07,
+                "seconds": 44.9
+              },
+              "a0.75_g0.2": {
+                "top1": 0.3644,
+                "gainPts": 2.95,
+                "seconds": 44.3
+              }
+            }
+          },
+          "loo_cursive_v2": {
+            "samples": 848,
+            "rawTop1": 0.5436,
+            "bestRescoredTop1": 0.5189,
+            "bestGainPts": -2.48,
+            "bestConfig": "a0.35_g0.25",
+            "sweep": {
+              "a0.35_g0.25": {
+                "top1": 0.5189,
+                "gainPts": -2.48,
+                "seconds": 44.2
+              },
+              "a0.55_g0.25": {
+                "top1": 0.4847,
+                "gainPts": -5.9,
+                "seconds": 44.3
+              },
+              "a0.75_g0.2": {
+                "top1": 0.4611,
+                "gainPts": -8.25,
+                "seconds": 44.6
+              }
+            }
+          }
+        },
+        "Tang. 2892": {
+          "baseline_mixocr_v4.9": {
+            "samples": 1205,
+            "rawTop1": 0.6838,
+            "bestRescoredTop1": 0.756,
+            "bestGainPts": 7.22,
+            "bestConfig": "a0.35_g0.25",
+            "sweep": {
+              "a0.35_g0.25": {
+                "top1": 0.756,
+                "gainPts": 7.22,
+                "seconds": 63.6
+              },
+              "a0.55_g0.25": {
+                "top1": 0.7527,
+                "gainPts": 6.89,
+                "seconds": 63.2
+              },
+              "a0.75_g0.2": {
+                "top1": 0.7419,
+                "gainPts": 5.81,
+                "seconds": 63.3
+              }
+            }
+          },
+          "loo_cursive_v2": {
+            "samples": 1205,
+            "rawTop1": 0.8041,
+            "bestRescoredTop1": 0.7917,
+            "bestGainPts": -1.24,
+            "bestConfig": "a0.35_g0.25",
+            "sweep": {
+              "a0.35_g0.25": {
+                "top1": 0.7917,
+                "gainPts": -1.24,
+                "seconds": 63.3
+              },
+              "a0.55_g0.25": {
+                "top1": 0.7743,
+                "gainPts": -2.99,
+                "seconds": 63.4
+              },
+              "a0.75_g0.2": {
+                "top1": 0.7361,
+                "gainPts": -6.8,
+                "seconds": 63.8
+              }
+            }
+          }
+        }
+      },
+      "elapsedSeconds": 763.2
+    },
+    "vyutpatti-tangut-4b-sft": {
+      "strictlyBlindToWitnesses": true,
+      "witnesses": {
+        "Tang. 5116": {
+          "baseline_mixocr_v4.9": {
+            "samples": 848,
+            "rawTop1": 0.3349,
+            "bestRescoredTop1": 0.3785,
+            "bestGainPts": 4.36,
+            "bestConfig": "a0.35_g0.25",
+            "sweep": {
+              "a0.35_g0.25": {
+                "top1": 0.3785,
+                "gainPts": 4.36,
+                "seconds": 46.0
+              },
+              "a0.55_g0.25": {
+                "top1": 0.3715,
+                "gainPts": 3.66,
+                "seconds": 45.6
+              },
+              "a0.75_g0.2": {
+                "top1": 0.3479,
+                "gainPts": 1.3,
+                "seconds": 45.5
+              }
+            }
+          },
+          "loo_cursive_v2": {
+            "samples": 848,
+            "rawTop1": 0.5436,
+            "bestRescoredTop1": 0.5094,
+            "bestGainPts": -3.42,
+            "bestConfig": "a0.35_g0.25",
+            "sweep": {
+              "a0.35_g0.25": {
+                "top1": 0.5094,
+                "gainPts": -3.42,
+                "seconds": 45.5
+              },
+              "a0.55_g0.25": {
+                "top1": 0.4823,
+                "gainPts": -6.13,
+                "seconds": 45.3
+              },
+              "a0.75_g0.2": {
+                "top1": 0.4351,
+                "gainPts": -10.85,
+                "seconds": 45.4
+              }
+            }
+          }
+        },
+        "Tang. 2892": {
+          "baseline_mixocr_v4.9": {
+            "samples": 1205,
+            "rawTop1": 0.6838,
+            "bestRescoredTop1": 0.7535,
+            "bestGainPts": 6.97,
+            "bestConfig": "a0.35_g0.25",
+            "sweep": {
+              "a0.35_g0.25": {
+                "top1": 0.7535,
+                "gainPts": 6.97,
+                "seconds": 64.3
+              },
+              "a0.55_g0.25": {
+                "top1": 0.7336,
+                "gainPts": 4.98,
+                "seconds": 64.6
+              },
+              "a0.75_g0.2": {
+                "top1": 0.7095,
+                "gainPts": 2.57,
+                "seconds": 64.5
+              }
+            }
+          },
+          "loo_cursive_v2": {
+            "samples": 1205,
+            "rawTop1": 0.8041,
+            "bestRescoredTop1": 0.7876,
+            "bestGainPts": -1.66,
+            "bestConfig": "a0.35_g0.25",
+            "sweep": {
+              "a0.35_g0.25": {
+                "top1": 0.7876,
+                "gainPts": -1.66,
+                "seconds": 64.1
+              },
+              "a0.55_g0.25": {
+                "top1": 0.761,
+                "gainPts": -4.32,
+                "seconds": 64.4
+              },
+              "a0.75_g0.2": {
+                "top1": 0.7237,
+                "gainPts": -8.05,
+                "seconds": 64.7
+              }
+            }
+          }
+        }
+      },
+      "elapsedSeconds": 781.8
+    }
+  },
+  "totalSeconds": 1547.7
+}
