@@ -30,8 +30,8 @@
 
 **`Vyutpatti-Tangut-OCR`** (formerly `Vyutpatti-Tangut-Cursive-OCR`) is an open-source, CPU-runnable specialized Tangut (西夏文) OCR suite built on top of FlagRain's MIT-licensed `tangut-mixocr` (`mixocr-v4.9`) ONNX backbone. It addresses two core bottlenecks in Tangut philological digitization:
 
-1. **Cursive & Handwritten Khara-Khoto Manuscripts (`mixocr-v4.9-cursive-v2`, `8.5 MB`)**: A domain-gated dual-embedding residual adapter covering **505 Unicode Tangut characters**, improving Top-1 recognition by **+23.23 pts** on unseen Khara-Khoto manuscript `Tang. 5116` and **+27.16 pts** on unseen BabelStone cursive manuscripts while preserving `100.00%` zero-regression accuracy on printed/woodblock (*kaishu*) materials.
-2. **CASS Four-Line / Three-Line Interlinear Academic Tables (`cass-table-v1`, `11.5 MB`)**: A dedicated structured OCR and bidirectional phonological-lexical joint decoder for modern Chinese Tangutological publications formatted in Word-bordered CASS interlinear tables (社科院「四行對譯法」: Tangut text, Gong Hwang-cherng IPA reconstruction, Sofronov rhyme codes, Chinese/Leipzig word-by-word glosses, and merged sentence translations, as well as three-line dhāraṇī/Sanskrit tables). Directly exports clean **Leipzig `gloss` Markdown**, **LaTeX (`expex` / `gb4e`)**, **JSON**, and an interactive **Red/Yellow/Green QA audit HTML report**.
+1. **Cursive & Handwritten Khara-Khoto Manuscripts (`mixocr-v4.9-cursive-v2`, `8.5 MB`)**: A domain-gated dual-embedding residual adapter covering **505 Unicode Tangut characters**, improving Top-1 recognition by **+23.23 pts** on unseen Khara-Khoto manuscript `Tang. 5116` and **+27.16 pts** on unseen BabelStone cursive manuscripts while preserving `100.00%` zero-regression accuracy on printed/woodblock (*kaishu*) materials. **New in v2.1**: Top-K **bidirectional neural + 5-gram LM sequence rescoring (`--glyph-seq`)** using `lm.npz` + `nnlm.onnx` (+10.73 / +15.27 pts on baseline and +2.59 / +4.56 pts on unseen LOO `cursive-v2` lines), out-of-the-box CLI path defaults, and reproducible v2 witness + real woodblock negative training options.
+2. **CASS Four-Line / Three-Line Interlinear Academic Tables (`cass-table-v1`, `11.5 MB`)**: A dedicated structured OCR and bidirectional phonological-lexical joint decoder for modern Chinese Tangutological publications formatted in Word-bordered, **three-line (三線表), or borderless whitespace-aligned** interlinear tables (社科院「四行對譯法」: Tangut text, Gong Hwang-cherng IPA reconstruction, Sofronov rhyme codes, Chinese/Leipzig word-by-word glosses, and merged sentence translations, as well as three-line dhāraṇī/Sanskrit tables). **New in v2.1**: **script-constrained neural CTC sequence OCR (`sequence_ocr.py`)** fused with local visual classifiers for cross-font / OOV IPA, rhymes, and Sanskrit IAST (boosting unseen Times New Roman & Arial Unicode IPA/rhyme accuracy from 0–10% to **100%** with zero extra weights), proper `colspan >= 2` merged-gloss word grouping, cross-page stanza stitching, variant-preserving bidirectional repair, calibrated QA tiers, and LaTeX special-character escaping. Directly exports clean **Leipzig `gloss` Markdown**, **LaTeX (`expex` / `gb4e`)**, **JSON**, and an interactive **Red/Yellow/Green QA audit HTML report**.
 
 ---
 
@@ -53,6 +53,15 @@
 | Unseen Cursive Manuscripts (BabelStone LOOCV · Top-1) | 173 | 30.64% | **57.80%** | **+27.16 pts** |
 | Unseen Cursive Manuscripts (BabelStone LOOCV · Top-5 / Top-24) | 173 | 47.40% / 65.90% | **78.03% / 85.55%** | **+30.63 / +19.65 pts** |
 | Unseen Printed / Woodblock Holdout (Top-1) | 982 | 100.00% | **100.00%** | **0.00 pts** |
+
+#### v2.1 Line-Level Bidirectional LM Rescoring (`--glyph-seq`, [`eval_reports/v2_1_upgrades_meta.json`](eval_reports/v2_1_upgrades_meta.json))
+
+| Zero-Leakage Unseen Witness Lines | Samples | Visual Top-1 | `+ Bidir LM (5-gram + nnlm.onnx)` | Gain |
+| --- | ---: | ---: | ---: | ---: |
+| Baseline `mixocr-v4.9` on `Tang. 5116` | 848 | 33.49% | **44.22%** | **+10.73 pts** |
+| Baseline `mixocr-v4.9` on `Tang. 2892` | 1,205 | 68.38% | **83.65%** | **+15.27 pts** |
+| LOO `mixocr-v4.9-cursive-v2` on unseen `Tang. 5116` | 848 | 54.36% | **56.96%** | **+2.59 pts** |
+| LOO `mixocr-v4.9-cursive-v2` on unseen `Tang. 2892` | 1,205 | 80.41% | **84.98%** | **+4.56 pts** |
 
 ---
 
@@ -83,26 +92,40 @@ Evaluated under a strict page-level zero-leakage split (**96 training pages / 25
 | **Sofronov Rhyme Codes · `+ Bidirectional Tangut Repair`** | 2,067 | **98.50%** *(+13.11 pts)* | **87.66%** *(+37.54 pts)* |
 | Leipzig Grammatical Gloss Tags (`P1`, `AGR`, `ERG`, `QUOT`, `△`, …) | 271 | **100.00%** | **85.61%** |
 
+#### v2.1 Cross-Font Generalization (`sequence_ocr.py` Fusion, [`eval_reports/v2_1_upgrades_meta.json`](eval_reports/v2_1_upgrades_meta.json))
+
+| Unseen Font (Zero Font-Specific Retraining) | Local Visual Only (IPA / Rhyme) | `+ ScriptConstrainedSeqOCR` (IPA / Rhyme) |
+| --- | :---: | :---: |
+| Times New Roman (Serif) | 0.0% / 0.0% | **100.0% / 100.0%** |
+| Arial Unicode (Sans-Serif) | 8.3% / 10.0% | **100.0% / 100.0%** |
+| Georgia (Serif) | 0.0% / 0.0% | **58.3% / 80.0%** |
+
 ---
 
 ### Installation & Usage
 
 ```bash
-# 1. Install dependencies and download all weights (cursive-v2 + cass-table-v1) from Hugging Face Hub
-pip install -r requirements.txt
-python3 -m vyutpatti_tangut_ocr.download_weights
+# 1. Install package (editable or standard) and download weights + upstream mixocr-v4.9 backbone
+pip install -e .
+python3 -m vyutpatti_tangut_ocr.download_weights --with-upstream
 
 # 2. Cursive & Handwritten Manuscript OCR (`auto`: domain-gated; `cursive`: cursive-focused; `off`: baseline)
 python3 -m vyutpatti_tangut_ocr.flagrain_cursive_ocr --cursive-mode auto page.png
 python3 -m vyutpatti_tangut_ocr.flagrain_cursive_ocr --cursive-mode cursive scroll.png
+# Ordered sequence of cursive glyph crops with Top-K bidirectional LM rescoring:
+python3 -m vyutpatti_tangut_ocr.flagrain_cursive_ocr --glyph-seq --cursive-mode cursive g1.png g2.png g3.png
 
-# 3. CASS Four-Line / Three-Line Interlinear Table OCR -> Leipzig gloss, LaTeX expex/gb4e, or QA Audit HTML
+# 3. CASS Four-Line / Three-Line / Borderless Interlinear Table OCR -> Leipzig gloss, LaTeX expex/gb4e, or QA Audit HTML
 python3 -m vyutpatti_tangut_ocr.cass_table_ocr page.jpg --format gloss
 python3 -m vyutpatti_tangut_ocr.cass_table_ocr --pdf book.pdf --pages 1-10 --format expex --out book.tex --audit-html audit.html
 python3 -m vyutpatti_tangut_ocr.cass_table_ocr --pdf book.pdf --pages 1-10 --format gb4e --out book_gb4e.tex
 
-# 4. Train / fine-tune CASS table adapter on your own copyable CASS-format PDF
+# 4. Train / fine-tune CASS table adapter or cursive v2 adapter
 python3 -m vyutpatti_tangut_ocr.train_cass_table_ocr --pdf your_edition.pdf --train-pages 1-80 --test-pages 81-100
+python3 -m vyutpatti_tangut_ocr.train_tangut_cursive_ocr --manuscript-manifest your_glyphs.json --printed-negatives-dir woodblock_crops/
+
+# 5. Run automated unit tests
+python3 -m unittest discover -s tests -v
 ```
 
 ### Licensing and Attribution
@@ -166,15 +189,19 @@ python3 -m vyutpatti_tangut_ocr.train_cass_table_ocr --pdf your_edition.pdf --tr
 ### 使用方式
 
 ```bash
-# 1. 安裝相依套件並自 Hugging Face Hub 下載全套權重（cursive-v2 + cass-table-v1）
-pip install -r requirements.txt
-python3 -m vyutpatti_tangut_ocr.download_weights
+# 1. 安裝套件並一鍵下載全套權重（cursive-v2 + cass-table-v1）與上游 mixocr-v4.9 骨幹
+pip install -e .
+python3 -m vyutpatti_tangut_ocr.download_weights --with-upstream
 
-# 2. 草書／寫本 OCR
+# 2. 草書／寫本 OCR（含 --glyph-seq 雙向語言模型重排）
 python3 -m vyutpatti_tangut_ocr.flagrain_cursive_ocr --cursive-mode auto page.png
 python3 -m vyutpatti_tangut_ocr.flagrain_cursive_ocr --cursive-mode cursive scroll.png
+python3 -m vyutpatti_tangut_ocr.flagrain_cursive_ocr --glyph-seq --cursive-mode cursive g1.png g2.png g3.png
 
-# 3. 社科院四行對譯法／三行陀羅尼表 OCR（直接匯出 Leipzig gloss、LaTeX expex/gb4e 與校對報告）
+# 3. 社科院四行對譯法／三線表／無框線對譯表 OCR（自動跨頁拼接、合併儲存格對齊與 LaTeX 轉義）
 python3 -m vyutpatti_tangut_ocr.cass_table_ocr page.jpg --format gloss
 python3 -m vyutpatti_tangut_ocr.cass_table_ocr --pdf book.pdf --pages 1-10 --format expex --out book.tex --audit-html audit.html
+
+# 4. 執行單元測試
+python3 -m unittest discover -s tests -v
 ```

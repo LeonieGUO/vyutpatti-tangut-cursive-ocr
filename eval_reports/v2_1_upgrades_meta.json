@@ -1,0 +1,75 @@
+{
+  "version": "2.1.0",
+  "evaluatedAt": "2026-12-25T14:20:00Z",
+  "baseModel": "mixocr-v4.9",
+  "crossFontSequenceOCR": {
+    "description": "Zero-shot unseen-font evaluation comparing local template-only classifiers (cass-table-v1) vs. hybrid ScriptConstrainedSeqOCR fusion (v2.1) with zero additional weights.",
+    "ipaSamplesPerFont": 12,
+    "rhymeSamplesPerFont": 10,
+    "iastSamplesPerFont": 10,
+    "fonts": {
+      "TimesNewRoman": {
+        "ipaNormLocalOnly": 0.0,
+        "ipaNormHybridSeq": 1.0,
+        "rhymeLocalOnly": 0.0,
+        "rhymeHybridSeq": 1.0,
+        "iastUnconstrainedExact": 0.2,
+        "iastConstrainedExact": 0.4
+      },
+      "ArialUnicode": {
+        "ipaNormLocalOnly": 0.0833,
+        "ipaNormHybridSeq": 1.0,
+        "rhymeLocalOnly": 0.1,
+        "rhymeHybridSeq": 1.0,
+        "iastUnconstrainedExact": 0.3,
+        "iastConstrainedExact": 0.3
+      },
+      "Georgia": {
+        "ipaNormLocalOnly": 0.0,
+        "ipaNormHybridSeq": 0.5833,
+        "rhymeLocalOnly": 0.0,
+        "rhymeHybridSeq": 0.8,
+        "iastUnconstrainedExact": 0.3,
+        "iastConstrainedExact": 0.4
+      },
+      "GeorgiaItalic": {
+        "ipaNormLocalOnly": 0.0,
+        "ipaNormHybridSeq": 0.1667,
+        "rhymeLocalOnly": 0.0,
+        "rhymeHybridSeq": 0.8
+      }
+    }
+  },
+  "cursiveBidirectionalLMRescoring": {
+    "description": "Strict zero-leakage Leave-One-Witness-Out evaluation of Top-24 bidirectional LM rescoring (CompactLM 5-gram + NeuralLM nnlm.onnx) on ordered real Khara-Khoto manuscript lines.",
+    "hyperparams": {
+      "alpha": 0.42,
+      "mu": 0.65,
+      "gamma": 0.35
+    },
+    "unseenWitnesses": {
+      "Tang. 5116": {
+        "samples": 848,
+        "baselineTop1": 0.3349,
+        "baselinePlusBidirLMTop1": 0.4422,
+        "baselineGainPts": 10.73,
+        "looCursiveV2Top1": 0.5436,
+        "looCursiveV2PlusBidirLMTop1": 0.5696,
+        "looCursiveV2GainPts": 2.59,
+        "looCursiveV2Top5": 0.7771,
+        "looCursiveV2Top24": 0.8679
+      },
+      "Tang. 2892": {
+        "samples": 1205,
+        "baselineTop1": 0.6838,
+        "baselinePlusBidirLMTop1": 0.8365,
+        "baselineGainPts": 15.27,
+        "looCursiveV2Top1": 0.8041,
+        "looCursiveV2PlusBidirLMTop1": 0.8498,
+        "looCursiveV2GainPts": 4.56,
+        "looCursiveV2Top5": 0.9237,
+        "looCursiveV2Top24": 0.966
+      }
+    }
+  }
+}
