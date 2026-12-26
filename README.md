@@ -1,7 +1,7 @@
 # Vyutpatti-Tangut-OCR v3.0
 
 **100% Clean-Room, Multi-Script Historical & Philological Tangut (西夏文) OCR Suite**
-**全自主架構、多文字西夏文歷史文獻與對譯表格 OCR 引擎（零第三方西夏文 OCR 依賴）**
+**多文字西夏文歷史文獻與對譯表格 OCR 引擎**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Weights on Hugging Face](https://img.shields.io/badge/HuggingFace-XiajieGuo%2Fvyutpatti--tangut--ocr-yellow)](https://huggingface.co/XiajieGuo/vyutpatti-tangut-ocr)
